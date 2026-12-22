@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 import argparse
 import copy
+from collections import deque
 import csv
 import importlib.util
 import json
 import math
 import os
+import signal
 import threading
 import time
 from dataclasses import dataclass
@@ -29,32 +31,77 @@ else:
 
 
 from hand_motor_map import (
-    FINGER_MOTOR_IDS_BY_HAND, HAND_MOTOR_MAP, MAPPING_VERSION, MOTOR_COUNT,
+    FLEXOR_MOTOR_IDS_BY_HAND, FINGER_MOTOR_IDS_BY_HAND, HAND_MOTOR_MAP, MAPPING_VERSION, MOTOR_COUNT,
     WRIST_MOTOR_MAP, finger_assist_motor_layout,
 )
 from yhand_pretighten import ZERO_CONFIRMATIONS, ZERO_TIMEOUT_SEC, ZERO_TOLERANCE_DEG, ZeroFeedback
 
-CONTROL_PERIOD_SEC = 0.02
+CONTROL_PERIOD_SEC = 0.01
+SINGLE_MOTOR_SPEED_DEG_S = 200.0
+SINGLE_MOTOR_ACCEL_DEG_S2 = 500.0
+RIGHT_FLEXOR_SPEED_DEG_S = 300.0
+RIGHT_FLEXOR_ACCEL_DEG_S2 = 750.0
+LEGACY_CONTROL_PERIOD_SEC = 0.02
 ARRIVAL_POS_TOL = 7.0
+INTERACTIVE_ARRIVAL_TOL_DEG = 3.0
+INTERACTIVE_RELEASE_KI = 0.15  # C3. Set to None for the symmetric baseline.
+SINGLE_MOTOR_VELOCITY_FF_SCALE = 1.0
 ARRIVAL_CONFIRM_FRAMES = 30
 SINGLE_MOTOR_TIMEOUT_SEC = 5.0
 POSITION_INTEGRAL_GAIN = 0.001
+# Existing motor profiles specify gain per feedback frame at 50 Hz.
+INTEGRAL_REFERENCE_HZ = 50.0
+ZERO_KI = POSITION_INTEGRAL_GAIN * INTEGRAL_REFERENCE_HZ
+INTEGRAL_FULL_ERROR_DEG = 10.0
+INTEGRAL_MIN_WEIGHT = 0.30
+INTEGRAL_MAX_INTERVAL_SEC = 0.1
 SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG = 30.0
 SINGLE_MOTOR_INTEGRAL_LIMIT_A = 0.50
+SETTLE_KI = 0.01
+SETTLE_TRIM_LIMIT_A = 0.05
+SETTLE_TENSION_SEC = 0.2
+SETTLE_ERROR_DEG = 1.0
+SETTLE_SPAN_DEG = 0.2
+SETTLE_STABLE_SEC = 0.4
+SETTLE_TIMEOUT_SEC = 3.0
 RETURN_ZERO_TIMEOUT_SEC = 6.0
 REPLAY_SNAPSHOT_TIMEOUT_SEC = 6.0
 FEEDBACK_STALE_SEC = 1.0
 TOPIC_CONFLICT_CONFIRM_SEC = 2.0
 TOR_PAIR_MAX_DIFF_A = 0.1
+FLEXOR_PAYOUT_A = 0.05
+# Absolute extensor feedback angle. Single-flexor fingers use the deep limit.
+PAYOUT_LIMITS_DEG = {
+    hand: {motors[role]: limit
+           for motors in fingers.values()
+           for role, limit in (("flex_deep", 500.), ("flex_shallow", 200.), ("flexor", 500.))
+           if role in motors}
+    for hand, fingers in HAND_MOTOR_MAP.items()
+}
 ANTAGONIST_RELEASE_CURRENT_A = 0.02
-ARRIVED_TENSION_CURRENT_A = -0.08
+INTERACTIVE_RELEASE_CURRENT_A = {"left": ANTAGONIST_RELEASE_CURRENT_A, "right": FLEXOR_PAYOUT_A}
+ARRIVED_TENSION_CURRENT_A = -0.08  # Paired motion and historical tuning protocols.
+HOLD_STRATEGIES = ("T0", "T1", "T2")
+DEFAULT_HOLD_STRATEGY = "T2"
+TENSION_CURRENT_A = -0.05
+TENSION_SEC = 3.0
+FROZEN_HOLD_SEC = 1.0
 ZERO_SWAY_RELEASE_TOR_A = 0.1
 ZERO_SWAY_RELEASE_SEC = 0.0
 ZERO_FLEXOR_RELEASE_TOR_A = 0.2
 ZERO_FLEXOR_RELEASE_SEC = 0.5
+DEFAULT_ZERO_PROFILE = "R1"
+C_ZERO_RAMP_LIMITS = (500., 1250.)  # deg/s, deg/s²
+HAND_ZERO_PROFILE = "C"
+INTERACTIVE_ZERO_TOLERANCE_DEG = {"right": 3., "left": 3.}
+ZERO_STABLE_SPAN_DEG = 1.0
+ZERO_STABLE_FRAMES = 30
+FLEXOR_RELEASE_HOLD_SEC = 2.0
+ZERO_RELEASE_KI = 0.15
 # M2 Demo zero-position gains, integral limit, and release time.
 ZERO_KP = 500.0
 ZERO_KD = 10.0
+INTERACTIVE_ZERO_EXTENSOR_KD = {"left": 5., "right": 5.0}
 ZERO_INTEGRAL_LIMIT = 1.0
 ZERO_OUTPUT_RELEASE_SEC = 0.5
 SNAPSHOT_FILE_SCHEMA = "motor_position_test.snapshot.v1"
@@ -763,6 +810,14 @@ class MotorFeedback:
     tor: float | None = None
     kp: float | None = None
     kd: float | None = None
+    error: int | None = None
+    # Controller diagnostics for this feedback sample, not driver fields.
+    ramp_phase: str | None = None
+    planned_vel_deg_s: float | None = None
+    effective_ki: float | None = None
+    fast_release: bool = False
+    release_clamped: bool = False
+    updated_integral_a: float | None = None
 
 
 @dataclass
@@ -993,7 +1048,7 @@ def _load_defaults_from_py(defaults_path: Path):
     return defaults
 
 
-def _load_defaults_from_json(defaults_path: Path):
+def _load_defaults_from_json(defaults_path: Path, *, single_motor=False):
     config = json.loads(defaults_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or config.get("motor_mapping_version") != MAPPING_VERSION:
         raise ValueError(f"{defaults_path}: expected motor_mapping_version={MAPPING_VERSION}")
@@ -1035,8 +1090,535 @@ def _load_defaults_from_json(defaults_path: Path):
                     profile["ki"][idx] = gain
                     # Snapshot replay reads the normalized feedforward field.
                     profile["tor_active"][idx] = 0.0
+        if single_motor and "single_motor_pd" in config:
+            pd = config["single_motor_pd"]
+            for field in ("kp", "kd"):
+                value = pd.get(field) if isinstance(pd, dict) else None
+                if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f"{defaults_path}: invalid single_motor_pd.{field}")
+                profile["replay_" + field] = profile[field]
+                profile[field] = [float(value)] * MOTOR_COUNT
         defaults[hand] = profile
     return defaults
+
+
+class PositionRamp:
+    """Rest-to-rest trapezoid, triangular for short moves. Advance only on fresh feedback."""
+
+    def __init__(self, start, target, *, speed_deg_s=SINGLE_MOTOR_SPEED_DEG_S,
+                 accel_deg_s2=SINGLE_MOTOR_ACCEL_DEG_S2, motion_ki=None, release_ki=None,
+                 velocity_ff_scale=SINGLE_MOTOR_VELOCITY_FF_SCALE, phase_ki=None, direct_position=False):
+        if not math.isfinite(speed_deg_s) or speed_deg_s <= 0:
+            raise ValueError("轨迹速度上限必须为正有限值")
+        if not math.isfinite(accel_deg_s2) or accel_deg_s2 <= 0:
+            raise ValueError("轨迹加速度必须为正有限值")
+        if motion_ki is not None and (not math.isfinite(motion_ki) or motion_ki < 0):
+            raise ValueError("运动 Ki 必须为非负有限值")
+        if release_ki is not None:
+            if motion_ki is not None or not math.isfinite(release_ki) or release_ki <= 0:
+                raise ValueError("方案 C 释放 Ki 必须为正有限值，且不能与方案 B 同时使用")
+        if not 0.0 <= velocity_ff_scale <= 1.0:
+            raise ValueError("速度前馈比例必须在 0 到 1 之间")
+        if phase_ki is not None:
+            if (motion_ki is not None or set(phase_ki) != {"accel", "cruise", "decel"}
+                    or any(not math.isfinite(v) or v < 0 for v in phase_ki.values())):
+                raise ValueError("分阶段 Ki 需要三个非负有限值，且不能与方案 B 同用")
+        self.phase_ki = phase_ki
+        self.direct_position = direct_position
+        self.first_command_ts = None
+        self.velocity_ff_scale = velocity_ff_scale
+        self.release_ki = release_ki
+        self.motion_ki = motion_ki
+        self.accel = accel_deg_s2
+        self.start = start
+        self.target = target
+        self.direction = math.copysign(1.0, target - start)
+        distance = abs(target - start)
+        self.speed = min(speed_deg_s, math.sqrt(distance * self.accel))
+        self.rise = self.speed / self.accel
+        self.duration = self.rise + distance / self.speed if distance else 0.0
+        self.elapsed = 0.0
+        self.planned_vel_deg_s = 0.0
+        self.last_tick = None
+        self.last_sample = None
+        self.final_ts = None
+
+    def position(self, t):
+        if t >= self.duration:
+            return self.target
+        if t < self.rise:
+            return self.start + self.direction * 0.5 * self.accel * t ** 2
+        if t < self.duration - self.rise:
+            return self.start + self.direction * self.speed * (t - self.rise / 2)
+        return self.target - self.direction * 0.5 * self.accel * (self.duration - t) ** 2
+
+    def velocity(self, t):
+        """Signed derivative of position(t), in degrees per second."""
+        if t <= 0.0 or t >= self.duration:
+            return 0.0
+        return self.direction * min(self.accel * t, self.speed, self.accel * (self.duration - t))
+
+    def phase(self):
+        if self.final_ts is not None or self.elapsed >= self.duration:
+            return "confirm"
+        if self.elapsed < self.rise:
+            return "accel"
+        if self.elapsed < self.duration - self.rise:
+            return "cruise"
+        return "decel"
+
+    def scheduled_ki(self, final_ki):
+        """Restore Ki only on the braking leg, including for triangular profiles."""
+        if self.phase() == "confirm":
+            return final_ki
+        remaining = min(1.0, (self.duration - self.elapsed) / self.rise)
+        return self.motion_ki + (final_ki - self.motion_ki) * (1.0 - remaining)
+
+    def advance(self, now, sample_ts, *, max_step_sec=CONTROL_PERIOD_SEC):
+        previous_elapsed = self.elapsed
+        if self.last_tick is not None and sample_ts != self.last_sample:
+            # Do not catch up in a single jump after a delayed callback.
+            self.elapsed += min(max_step_sec, max(0.0, now - self.last_tick))
+        self.last_tick = now
+        self.last_sample = sample_ts
+        command = self.position(self.elapsed)
+        if command == self.target and self.final_ts is None:
+            self.final_ts = now
+        # Use the same unscaled reference for the MIT command and tuning log.
+        advancing = self.elapsed > previous_elapsed and self.final_ts is None
+        self.planned_vel_deg_s = self.velocity(self.elapsed) if advancing else 0.0
+        # The direct test keeps the same timed velocity reference, but steps position immediately.
+        if self.first_command_ts is None:
+            self.first_command_ts = now
+        return self.target if self.direct_position else command
+
+
+ZERO_GROUPS_BY_HAND = {
+    hand: {
+        motors["extensor"]: frozenset(motors[role] for role in ("flex_deep", "flex_shallow", "flexor")
+                                      if role in motors)
+        for finger, motors in fingers.items() if finger != "thumb"
+    }
+    for hand, fingers in HAND_MOTOR_MAP.items()
+}
+RIGHT_ZERO_GROUPS = ZERO_GROUPS_BY_HAND["right"]
+RIGHT_ZERO_FLEXORS = frozenset().union(*RIGHT_ZERO_GROUPS.values())
+
+
+def crossed_zero(previous, current, dt):
+    """A sign change can trigger release, never a successful arrival."""
+    if not 0 < dt <= INTEGRAL_MAX_INTERVAL_SEC:
+        return False
+    before, before_fault = previous
+    after, after_fault = current
+    return (before_fault == after_fault == 0 and before is not None and after is not None
+            and math.isfinite(before) and math.isfinite(after)
+            and (before < 0 < after or after < 0 < before))
+
+
+class ProfiledZero(ZeroFeedback):
+    """PD, R1 and R2 share arrival criteria. Only R1 and R2 integrate."""
+
+    def __init__(self, mode, feedback, tolerance_deg=ZERO_TOLERANCE_DEG, *, ramp_limits=None, hand="right",
+                 confirm_motor_ids=None):
+        super().__init__(tolerance_deg, motor_ids=confirm_motor_ids)
+        if mode not in ("PD", "R1", "R2") or len(feedback) != MOTOR_COUNT or any(
+                f.error != 0 or f.pos is None or not math.isfinite(f.pos) for f in feedback):
+            raise RuntimeError("回零方案或起始反馈无效")
+        self.mode = mode
+        self.zero_groups = ZERO_GROUPS_BY_HAND[hand]
+        self.release_on_arrival = False
+        self.pd_on_arrival = set()
+        self.pd_holding = set()
+        self.resumed_at_zero = set()
+        self.extensor_windows = {}
+        if mode == "R2":
+            ramp_limits = (SINGLE_MOTOR_SPEED_DEG_S, SINGLE_MOTOR_ACCEL_DEG_S2)
+        self.starts = tuple(f.pos if ramp_limits else 0. for f in feedback)
+        self.distance = max(map(abs, self.starts))
+        self.ramp = (PositionRamp(self.distance, 0., speed_deg_s=ramp_limits[0],
+                                  accel_deg_s2=ramp_limits[1]) if self.distance else None)
+        self.window = deque(maxlen=ZERO_STABLE_FRAMES)
+        self.delay_deep_flexion = False
+        self.deep_resume_ts = None
+
+    def advance(self, matrix, now, sample_ts):
+        if self.delay_deep_flexion and not getattr(self, "stop_reason", ""):
+            if self.deep_resume_ts is None:
+                self.deep_resume_ts = now + 1.0
+            self.delay_deep_flexion = now < self.deep_resume_ts
+            for mid in PAIR_IDS:
+                pos, fault = self.motors[mid - 1]
+                row = matrix[mid - 1]
+                # Allow payout from negative positions, but do not pull back during the delay.
+                if self.delay_deep_flexion and (fault != 0 or pos is None or not math.isfinite(pos) or pos >= 0.):
+                    row[:] = [0.] * 5
+                elif not row[3]:
+                    row[:] = [0., 0., 0., ZERO_KP, ZERO_KD]
+        if self.ramp is None or getattr(self, "stop_reason", ""):
+            return
+        remaining = self.ramp.advance(now, sample_ts)
+        for mid, (cmd, start) in enumerate(zip(matrix, self.starts, strict=True), 1):
+            if mid in self.pd_holding or mid in self.resumed_at_zero:
+                continue
+            cmd[0] = start * (remaining / self.distance)
+            cmd[1] = self.ramp.planned_vel_deg_s * (start / self.distance)
+
+    def integrate(self, matrix, dt, prior_samples=()):
+        for ext, window in tuple(self.extensor_windows.items()):
+            pos, fault = self.motors[ext - 1]
+            if not 0 < dt <= INTEGRAL_MAX_INTERVAL_SEC or not self.at_zero(pos, fault):
+                window.clear()
+                continue
+            window.append(pos)
+            if len(window) < ZERO_STABLE_FRAMES or max(window) - min(window) > ZERO_STABLE_SPAN_DEG:
+                continue
+            # Resume only this finger once, with no stored integral from before release.
+            flexors = self.zero_groups[ext]
+            if self.release_on_arrival:
+                for mid in self.pd_holding.intersection(flexors):
+                    # Do not send a released flexor back to an unfinished shared ramp.
+                    self.resumed_at_zero.add(mid)
+                    matrix[mid - 1] = [0., 0., 0., ZERO_KP, ZERO_KD]
+            self.pd_on_arrival.difference_update(flexors)
+            self.pd_holding.difference_update(flexors)
+            del self.extensor_windows[ext]
+            # A different finger resuming control must not reset this finger's stability window.
+            if ext in self.motor_ids or not flexors.isdisjoint(self.motor_ids):
+                self.consecutive = 0
+        if self.delay_deep_flexion or not 0 < dt <= INTEGRAL_MAX_INTERVAL_SEC or (self.ramp and self.ramp.final_ts is None):
+            self.consecutive = 0
+        if not self.consecutive:
+            self.window.clear()
+        else:
+            self.window.append(tuple(self.motors[mid - 1][0] for mid in self.motor_ids))
+            if len(self.window) == ZERO_STABLE_FRAMES:
+                if any(max(axis) - min(axis) > ZERO_STABLE_SPAN_DEG for axis in zip(*self.window)):
+                    self.consecutive = ZERO_STABLE_FRAMES - 1
+        if self.mode == "PD":
+            # Pure PD applies during the approach and throughout the zero hold.
+            for cmd in matrix:
+                cmd[2] = 0.
+            return
+        limit = SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG
+        for mid, (cmd, (pos, fault)) in enumerate(zip(matrix, self.motors, strict=True), 1):
+            if mid in self.pd_on_arrival and mid not in self.pd_holding:
+                if self.at_zero(pos, fault) or (
+                        self.release_on_arrival and len(prior_samples) == MOTOR_COUNT
+                        and crossed_zero(prior_samples[mid - 1], (pos, fault), dt)):
+                    self.pd_holding.add(mid)
+            if mid in self.pd_holding:
+                cmd[2] = 0.
+                if self.release_on_arrival:
+                    cmd[:] = [0.] * 5
+                continue
+            if fault != 0 or pos is None or not math.isfinite(pos):
+                cmd[2] = 0.
+                continue
+            if not cmd[3] or not 0 < dt <= INTEGRAL_MAX_INTERVAL_SEC:
+                continue
+            error = max(-limit, min(limit, cmd[0] - pos))
+            release = error * cmd[2] < 0
+            delta = (ZERO_RELEASE_KI if release else ZERO_KI) * error * dt
+            if release and abs(delta) >= abs(cmd[2]):
+                delta = -cmd[2]
+            cmd[2] = max(-ZERO_INTEGRAL_LIMIT, min(ZERO_INTEGRAL_LIMIT, cmd[2] + delta))
+
+
+def hand_zero_options(hand, current_limit):
+    """Full-hand defaults for interaction, collection, pretightening and flexor cycles."""
+    return dict(zero_profile=HAND_ZERO_PROFILE,
+                zero_tolerance_deg=INTERACTIVE_ZERO_TOLERANCE_DEG[hand],
+                zero_extensor_kd=INTERACTIVE_ZERO_EXTENSOR_KD[hand],
+                flexor_pd_hold=True, flexor_pd_resume=True, flexor_release_resume=True,
+                four_finger_zero_limit=current_limit)
+
+
+def zero_current_limit(path):
+    limit = json.loads(path.read_text(encoding="utf-8")).get("max_current_limit_a")
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+        raise ValueError("回零保护需要配置正有限值 max_current_limit_a")
+    return limit
+
+
+SHALLOW_EXTENSOR_PAIRS = {m["flex_shallow"]: m["extensor"]
+                           for m in HAND_MOTOR_MAP["right"].values() if "flex_shallow" in m}
+
+
+class MotorStall(RuntimeError):
+    """A confirmed high-current stall, distinct from invalid feedback."""
+
+
+def check_flexor_stop(node):
+    reason = node.flexor_stop_reason
+    if isinstance(reason, MotorStall):
+        raise reason
+    if reason:
+        raise RuntimeError(f"{reason}，已释放全部输出")
+
+
+class FourFingerZero(ProfiledZero):
+    """Run PD or R1, stopping all output on extensor faults or stalls."""
+
+    stall_sec = 2.
+    stall_span_deg = .2
+
+    def __init__(self, feedback, tolerance_deg, current_limit, *, mode="R1", ramp_limits=None, hand="right",
+                 confirm_motor_ids=None):
+        super().__init__(mode, feedback, tolerance_deg, ramp_limits=ramp_limits, hand=hand,
+                         confirm_motor_ids=confirm_motor_ids)
+        self.high = .95 * current_limit
+        self.history = {ext: deque() for ext in self.zero_groups}
+        self.stop_reason = ""
+        self.stalled = False
+        self.shallow_release = False
+        self.released = set()
+
+    def update_shallow_release(self, matrix, feedback):
+        """Drop shallow flexor holding current while its extensor is still outside tolerance."""
+        for mid, ext in SHALLOW_EXTENSOR_PAIRS.items():
+            flex, antagonist = feedback[mid - 1], feedback[ext - 1]
+            if any(f.error != 0 or f.pos is None or not math.isfinite(f.pos)
+                   for f in (flex, antagonist)):
+                self.stop_reason = f"M{mid:02d}/M{ext:02d} 浅屈释放期间反馈无效"
+                self.consecutive = 0
+                matrix[:] = [[0.] * 5 for _ in range(MOTOR_COUNT)]
+                return
+            if mid in self.released:
+                # Positive drift can result from passive payout. Do not pull it back
+                # until the extensor arrives. Negative drift needs active payout.
+                if abs(antagonist.pos) <= self.tolerance or flex.pos < -self.tolerance:
+                    matrix[mid - 1] = [0., 0., 0., ZERO_KP, ZERO_KD]
+                    self.released.remove(mid)
+                    self.consecutive = 0
+                    self.window.clear()
+            elif abs(flex.pos) <= self.tolerance and abs(antagonist.pos) > self.tolerance:
+                matrix[mid - 1] = [0.] * 5
+                self.released.add(mid)
+
+    def protect(self, matrix, feedback, now):
+        if self.stop_reason:
+            return
+        for ext, samples in self.history.items():
+            fb = feedback[ext - 1]
+            if (fb.error != 0 or fb.pos is None or not math.isfinite(fb.pos)
+                    or fb.tor is None or not math.isfinite(fb.tor)):
+                self.stop_reason = f"M{ext:02d} 回零反馈无效"
+                break
+            waiting = abs(fb.pos) > self.tolerance
+            if samples and not 0 < now - samples[-1][0] <= INTEGRAL_MAX_INTERVAL_SEC:
+                samples.clear()
+            if not waiting or abs(fb.tor) < self.high:
+                samples.clear()
+                continue
+            samples.append((now, fb.pos))
+            while len(samples) > 1 and now - samples[1][0] >= self.stall_sec:
+                samples.popleft()
+            if now - samples[0][0] >= self.stall_sec:
+                positions = [pos for _, pos in samples]
+                span = max(positions) - min(positions)
+                if span <= self.stall_span_deg:
+                    self.stalled = True
+                    self.stop_reason = (f"M{ext:02d} 回零停滞，{self.stall_sec:g}s 位置极差 {span:.3f}°，"
+                                        f"位置 {fb.pos:.3f}°，反馈 {fb.tor:.3f} A")
+                    break
+        if self.stop_reason:
+            self.consecutive = 0
+            matrix[:] = [[0.] * 5 for _ in range(MOTOR_COUNT)]
+
+
+PAIR_IDS = tuple(HAND_MOTOR_MAP["right"][finger]["flex_deep"] for finger in ("index", "middle"))
+
+
+def _cut_limited_payout(matrix, feedback, limits):
+    # Clear only positive current commands. A new move must explicitly rearm payout.
+    for mid, limit in limits.items():
+        row, fb = matrix[mid - 1], feedback[mid - 1]
+        if row[2] > 0 and row[3:] == [0., 0.] and (
+                fb.error != 0 or fb.pos is None or not math.isfinite(fb.pos) or fb.pos >= limit):
+            row[2] = 0.
+
+
+class FlexorPayout:
+    """One-way payout cutoff per moving flexor. Compare with the final goal, not the ramp."""
+    stall_sec = .5
+    stall_span_deg = .2
+
+    def __init__(self, mid, target, extensors, current_limit, payout_limit):
+        self.mid = mid
+        self.target = target
+        self.extensors = extensors
+        self.payout_limit = payout_limit
+        self.high = .95 * current_limit
+        self.samples = deque()
+
+    def cut_payout(self, matrix, feedback):
+        # Only clear current here. Crossing back below the limit must not restart payout.
+        pos = feedback[self.mid - 1].pos
+        arrived = pos is None or not math.isfinite(pos) or abs(pos - self.target) <= INTERACTIVE_ARRIVAL_TOL_DEG
+        for ext in self.extensors:
+            sample = feedback[ext - 1]
+            if (arrived or sample.error != 0 or sample.pos is None
+                    or not math.isfinite(sample.pos) or sample.pos >= self.payout_limit):
+                matrix[ext - 1][2] = 0.
+
+    def update(self, matrix, feedback, now):
+        fb = feedback[self.mid - 1]
+        for mid in (self.mid, *self.extensors):
+            sample = feedback[mid - 1]
+            if (sample.error != 0 or sample.pos is None or not math.isfinite(sample.pos)
+                    or sample.tor is None or not math.isfinite(sample.tor)):
+                return f"M{mid:02d} 屈曲期间反馈无效"
+        self.cut_payout(matrix, feedback)
+        if abs(fb.pos - self.target) <= INTERACTIVE_ARRIVAL_TOL_DEG:
+            self.samples.clear()
+            return
+        if abs(fb.tor) < self.high:
+            self.samples.clear()
+            return
+        if self.samples and not 0 < now - self.samples[-1][0] <= INTEGRAL_MAX_INTERVAL_SEC:
+            self.samples.clear()
+        self.samples.append((now, fb.pos))
+        while len(self.samples) > 1 and now - self.samples[1][0] >= self.stall_sec:
+            self.samples.popleft()
+        if now - self.samples[0][0] >= self.stall_sec:
+            positions = [pos for _, pos in self.samples]
+            span = max(positions) - min(positions)
+            if span <= self.stall_span_deg:
+                return MotorStall(
+                    f"M{self.mid:02d} 屈曲停滞，{self.stall_sec:g}s 极差 {span:.3f}°，"
+                    f"位置 {fb.pos:.3f}°，反馈 {fb.tor:.3f} A")
+
+
+class DeepFlexPair:
+    """Advance one distance profile, scaling each motor's travel from its measured start."""
+
+    def __init__(self, starts, target):
+        self.starts = starts
+        self.target = target
+        distance = max(abs(target - start) for start in starts)
+        self.ramp = PositionRamp(0., distance, release_ki=INTERACTIVE_RELEASE_KI)
+        self.frames = []
+        self.confirmed = 0
+        self.status = None
+
+    def advance(self, matrix, now, sample_ts):
+        distance = self.ramp.advance(now, sample_ts)
+        progress = distance / self.ramp.target if self.ramp.target else 1.
+        for mid, start in zip(PAIR_IDS, self.starts):
+            matrix[mid - 1][0] = self.target if progress >= 1 else start + progress * (self.target - start)
+
+    def record(self, matrix, feedback, now):
+        row = dict(elapsed_sec=now - self.started, phase=self.ramp.phase(), target_deg=self.target)
+        errors = []
+        for mid in PAIR_IDS:
+            cmd = matrix[mid - 1]
+            fb = feedback[mid - 1]
+            prefix = f"m{mid:02d}_"
+            error = cmd[0] - fb.pos
+            errors.append(error)
+            row.update({prefix + "cmd_deg": cmd[0], prefix + "pos_deg": fb.pos,
+                        prefix + "tracking_deg": error, prefix + "velocity": fb.vel,
+                        prefix + "feedback_a": fb.tor, prefix + "integral_a": cmd[2]})
+        row["pos_diff_deg"] = row["m01_pos_deg"] - row["m16_pos_deg"]
+        row["tracking_diff_deg"] = errors[0] - errors[1]
+        self.frames.append(row)
+        in_band = self.ramp.final_ts is not None and max(map(abs, errors)) <= INTERACTIVE_ARRIVAL_TOL_DEG
+        self.confirmed = self.confirmed + 1 if in_band else 0
+
+    def save(self, directory):
+        if not self.frames:
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        stem = directory / datetime.now().strftime("right_M01_M16_%Y%m%d_%H%M%S_%f")
+        with stem.with_suffix(".csv").open("x", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=[*self.frames[0], "result"])
+            writer.writeheader()
+            writer.writerows(dict(row, result=self.status) for row in self.frames)
+        print(f"双指记录 {stem}.csv")
+        gaps = [abs(r["tracking_diff_deg"]) for r in self.frames]
+        print(f"两路跟踪误差之差的绝对值均值 {sum(gaps)/len(gaps):.2f}°，最大 {max(gaps):.2f}°")
+        _write_pair_plot(stem.with_suffix(".svg"), self.frames, self.status)
+        print(f"双指轨迹图 {stem}.svg")
+
+
+def _write_pair_plot(path, rows, status):
+    """Render after the motion so file I/O never delays the controller."""
+    end = max(.01, rows[-1]["elapsed_sec"])
+    svg = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560">',
+           '<rect width="960" height="560" fill="white"/><g font-family="sans-serif" fill="#24364c">',
+           f'<text x="72" y="32" font-size="20">右手深屈 · 目标 {rows[0]["target_deg"]:g}° · {status}</text>']
+    panels = [(84, 238, "电机位置 (°)   ·   虚线为规划位置",
+               [("m01_cmd_deg", "#087d9a"), ("m16_cmd_deg", "#d85b25"),
+                ("m01_pos_deg", "#087d9a"), ("m16_pos_deg", "#d85b25")]),
+              (386, 110, "跟踪误差之差 (°)   ·   M01 − M16", [("tracking_diff_deg", "#634bb1")])]
+    for top, height, title, series in panels:
+        values = [r[key] for r in rows for key, _ in series] + [0.]
+        lo, hi = math.floor(min(values)) - 1, math.ceil(max(values)) + 1
+        svg.append(f'<text x="72" y="{top-13}">{title}</text>')
+        for i in range(5):
+            y = top + height*i/4
+            svg.append(f'<path d="M72 {y}h856" stroke="#dce3e9"/>'
+                       f'<text x="64" y="{y+4}" text-anchor="end" font-size="12">{hi-(hi-lo)*i/4:.1f}</text>')
+        for key, color in series:
+            points = " ".join(f'{72+856*r["elapsed_sec"]/end:.2f},{top+height*(hi-r[key])/(hi-lo):.2f}' for r in rows)
+            dash = 'stroke-dasharray="5 5" opacity=".65"' if "_cmd_" in key else ""
+            svg.append(f'<polyline points="{points}" fill="none" stroke="{color}" stroke-width="2" {dash}/>')
+    for i in range(6):
+        svg.append(f'<text x="{72+856*i/5}" y="523" text-anchor="middle">{end*i/5:.2f}s</text>')
+    svg.append('<text x="626" y="32" fill="#087d9a">M01 食指</text>'
+               '<text x="777" y="32" fill="#d85b25">M16 中指</text></g></svg>')
+    path.write_text("\n".join(svg), encoding="utf-8")
+
+
+def _execute_deep_flex_pair(node, target, directory=None):
+    if node.hand != "right" or not node.use_time_integral or not math.isfinite(target) or not -600 <= target <= 0:
+        print("双指模式仅支持右手 M01、M16，公共目标范围为 −600° 至 0°。")
+        return
+    with node._lock:
+        now = time.monotonic()
+        if (not node.feedback_received or now - node.last_feedback_ts > FEEDBACK_STALE_SEC
+                or any(f.pos is None or f.error != 0 for f in node.latest_feedback)):
+            print("反馈过期、缺失或有电机故障，未启动双指运动。")
+            return
+        pair = DeepFlexPair([node.latest_feedback[m-1].pos for m in PAIR_IDS], target)
+        pair.started = now
+        matrix = [[0.] * 5 for _ in range(MOTOR_COUNT)]
+        cfg = node.defaults_hand
+        for mid, start in zip(PAIR_IDS, pair.starts):
+            i = mid - 1
+            node._apply_antagonist_release_current(matrix, mid, INTERACTIVE_RELEASE_CURRENT_A[node.hand])
+            matrix[i] = [start, cfg["vel"][i], 0., cfg["kp"][i], cfg["kd"][i]]
+        node._set_command_matrix_locked(matrix)
+        node._position_integral_limits = {m: SINGLE_MOTOR_INTEGRAL_LIMIT_A for m in PAIR_IDS}
+        node._pair_motion = pair
+        for mid in PAIR_IDS:
+            node._arm_flexor_locked(mid, target)
+    try:
+        while rclpy.ok():
+            time.sleep(CONTROL_PERIOD_SEC)
+            with node._lock:
+                if pair.status is not None:
+                    break
+                now = time.monotonic()
+                if node._pair_motion is not pair or now - node.last_feedback_ts > FEEDBACK_STALE_SEC:
+                    pair.status = "feedback_stale"
+                elif now - pair.started >= SINGLE_MOTOR_TIMEOUT_SEC + pair.ramp.duration:
+                    pair.status = "timeout"
+                if pair.status:
+                    break
+    finally:
+        with node._lock:
+            if pair.status != "reached":
+                pair.status = pair.status or "interrupted"
+                node._set_command_matrix_locked([[0.] * 5 for _ in range(MOTOR_COUNT)])
+    print(f"双指运动 {pair.status}，采样 {len(pair.frames)} 帧。"
+          + ("两路冻结积分并保持目标，其余 26 路张紧。" if pair.status == "reached" else "已释放全部输出。"))
+    try:
+        pair.save(directory or Path(__file__).resolve().parent / "motor_test_logs" / "deep_flex_pair")
+    except OSError as exc:
+        print(f"双指日志写入失败 {exc}")
+    return pair
 
 
 class MotorPositionTestNode(Node):
@@ -1048,16 +1630,46 @@ class MotorPositionTestNode(Node):
         defaults_hand,
         assist_mode: str = ASSIST_MODE_OFF,
         motor_feedback_csv_path: str = "auto",
+        *,
+        node_name: str | None = None,
+        feedback_observer=None,
+        publish_observer=None,
+        use_time_integral: bool = False,
+        zero_extensor_kd: float = ZERO_KD,
+        delay_deep_flexion: bool = False,
+        zero_tolerance_deg: float = ZERO_TOLERANCE_DEG,
+        zero_profile: str = DEFAULT_ZERO_PROFILE,
+        four_finger_zero_limit: float | None = None,
+        shallow_release: bool = False,
+        flexor_pd_hold: bool = False,
+        flexor_pd_resume: bool = False,
+        flexor_release_resume: bool = False,
+        flexor_current_limit: float = .5,
     ):
-        super().__init__(f"motor_position_test_{hand}")
+        super().__init__(node_name or f"motor_position_test_{hand}")
         if YHandMsg is None or Motor is None:
             raise RuntimeError("Cannot import devices_pkg.msg. Please source ROS2 workspace first.")
 
         self.hand = hand
+        self.zero_extensor_kd = zero_extensor_kd
+        self.delay_deep_flexion = delay_deep_flexion
+        self.zero_tolerance_deg = zero_tolerance_deg
+        self.zero_profile = zero_profile
+        self.four_finger_zero_limit = four_finger_zero_limit
+        self.flexor_current_limit = flexor_current_limit
+        self._payout_limits_deg = {}
+        self._flexor_payouts = []
+        self.flexor_stop_reason = ""
+        self.shallow_release = shallow_release
+        self.flexor_pd_hold = flexor_pd_hold
+        self.flexor_pd_resume = flexor_pd_resume
+        self.flexor_release_resume = flexor_release_resume
         self.cmd_topic = cmd_topic
         self.feedback_topic = feedback_topic
         self.defaults_hand = defaults_hand
         self.assist_mode = assist_mode
+        self.use_time_integral = use_time_integral
+        self.integral_min_weight = INTEGRAL_MIN_WEIGHT
 
         self._lock = threading.Lock()
         self.latest_feedback = [MotorFeedback() for _ in range(MOTOR_COUNT)]
@@ -1065,11 +1677,16 @@ class MotorPositionTestNode(Node):
         self.last_feedback_ts = 0.0
         self.feedback_stale = False
         self.watchdog_fallback_enabled = True
-        self.active_motor_id = None
         self.command_matrix = self._build_idle_tension_matrix()
         self._zero_feedback: ZeroFeedback | None = None
         self._command_sent = False
-        self._integrate_single_position = False
+        self._position_integral_limits: dict[int, float] = {}
+        self._integral_feedback_ts: float | None = None
+        self._position_ramp = None
+        self._pair_motion = None
+        self._feedback_observer = feedback_observer
+        self._publish_observer = publish_observer
+        self._last_published_command = None
         self.motor_feedback_csv_path_template = str(motor_feedback_csv_path)
         self.motor_feedback_csv_path = ""
         self.motor_feedback_frame_idx = 0
@@ -1082,7 +1699,9 @@ class MotorPositionTestNode(Node):
         self.subscription = self.create_subscription(
             YHandMsg, self.feedback_topic, self._feedback_cb, qos_profile_sensor_data
         )
-        self.publish_timer = self.create_timer(CONTROL_PERIOD_SEC, self._publish_cb)
+        # Keep per-frame collection gains at their original update rate.
+        self.control_period_sec = CONTROL_PERIOD_SEC if use_time_integral else LEGACY_CONTROL_PERIOD_SEC
+        self.publish_timer = self.create_timer(self.control_period_sec, self._publish_cb)
         self.watchdog_timer = self.create_timer(0.1, self._watchdog_cb)
 
         self.get_logger().info(
@@ -1180,9 +1799,34 @@ class MotorPositionTestNode(Node):
             matrix.append([0.0, 0.0, float(self.defaults_hand["tor"][i]), 0.0, 0.0])
         return matrix
 
-    def _apply_antagonist_release_current(self, matrix, motor_id: int):
-        for antagonist_id in _get_antagonist_motors(self.hand, motor_id):
-            matrix[antagonist_id - 1][2] = ANTAGONIST_RELEASE_CURRENT_A
+    def _apply_antagonist_release_current(self, matrix, motor_id: int, current_a: float):
+        thumb = HAND_MOTOR_MAP[self.hand]["thumb"]
+        if motor_id == thumb["opposition"]:
+            release_motor_ids = (
+                thumb["ext_short"], thumb["ext_long"], thumb["abduction"], thumb["adduction"],
+            )
+        else:
+            release_motor_ids = _get_antagonist_motors(self.hand, motor_id)
+        for release_motor_id in release_motor_ids:
+            matrix[release_motor_id - 1][2] = current_a
+
+    def _arm_flexor_locked(self, mid, target, overrides=None):
+        if mid not in FLEXOR_MOTOR_IDS_BY_HAND[self.hand]:
+            return
+        # Preserve assisted position commands and explicitly disabled channels.
+        extensors = [ext for ext in _get_antagonist_motors(self.hand, mid)
+                     if self.command_matrix[ext - 1][2] > 0
+                     and self.command_matrix[ext - 1][3:] == [0., 0.]]
+        if not extensors:
+            return
+        guard = FlexorPayout(mid, target, extensors, self.flexor_current_limit,
+                             PAYOUT_LIMITS_DEG[self.hand].get(mid, math.inf))
+        self._flexor_payouts.append(guard)
+        for ext in extensors:
+            # Preserve a lower explicit payout without exceeding the normal current.
+            row = self.command_matrix[ext - 1]
+            row[2] = min(row[2], FLEXOR_PAYOUT_A) if overrides and ext in overrides else FLEXOR_PAYOUT_A
+        guard.cut_payout(self.command_matrix, self.latest_feedback)
 
     def _build_all_zero_matrix(self):
         matrix = []
@@ -1192,8 +1836,8 @@ class MotorPositionTestNode(Node):
                     0.0,
                     0.0,
                     float(self.defaults_hand["tor"][i]),
-                    float(self.defaults_hand["kp"][i]),
-                    float(self.defaults_hand["kd"][i]),
+                    float(self.defaults_hand.get("replay_kp", self.defaults_hand["kp"])[i]),
+                    float(self.defaults_hand.get("replay_kd", self.defaults_hand["kd"])[i]),
                 ]
             )
         return matrix
@@ -1211,46 +1855,159 @@ class MotorPositionTestNode(Node):
                         tor=_to_float_or_none(m.tor),
                         kp=_to_float_or_none(m.kp),
                         kd=_to_float_or_none(m.kd),
+                        error=getattr(m, "error", None),
                     )
                 else:
                     self.latest_feedback[i] = MotorFeedback()
             self.feedback_received = True
             self.last_feedback_ts = now
             self.feedback_stale = False
+            _cut_limited_payout(self.command_matrix, self.latest_feedback, self._payout_limits_deg)
+            pair = getattr(self, "_pair_motion", None)
+            if pair is not None and any(f.pos is None or f.error != 0 for f in self.latest_feedback):
+                pair.status = "feedback_invalid"
+                self._set_command_matrix_locked([[0.] * 5 for _ in range(MOTOR_COUNT)])
+            if not self._command_sent:
+                for guard in self._flexor_payouts:
+                    guard.cut_payout(self.command_matrix, self.latest_feedback)
+            else:
+                for guard in self._flexor_payouts:
+                    reason = guard.update(self.command_matrix, self.latest_feedback, now)
+                    if reason:
+                        if pair is not None:
+                            pair.status = str(reason)
+                        self._set_command_matrix_locked([[0.] * 5 for _ in range(MOTOR_COUNT)])
+                        self.flexor_stop_reason = reason
+                        break
             if self._command_sent:
                 if self._zero_feedback is not None:
                     self._update_absolute_zero_locked(motors)
-                elif self._integrate_single_position:
-                    self._update_single_position_integral_locked(motors)
+                elif self._position_integral_limits:
+                    if pair is not None:
+                        pair.record(self.command_matrix, self.latest_feedback, now)
+                    self._update_position_integral_locked()
+                    if pair is not None and pair.confirmed >= ARRIVAL_CONFIRM_FRAMES:
+                        hold = [[0., 0., ARRIVED_TENSION_CURRENT_A, 0., 0.] for _ in range(MOTOR_COUNT)]
+                        for guard in self._flexor_payouts:
+                            for ext in guard.extensors:
+                                hold[ext - 1][2] = TENSION_CURRENT_A
+                        for mid in PAIR_IDS:
+                            hold[mid - 1] = self.command_matrix[mid - 1][:]
+                        self._set_command_matrix_locked(hold)
+                        pair.status = "reached"
 
-    def _update_single_position_integral_locked(self, motors):
-        idx = self.active_motor_id - 1
-        row = self.command_matrix[idx]
-        position = self.latest_feedback[idx].pos
-        if position is not None and motors[idx].error == 0:
-            error_limit = SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG
-            error = max(-error_limit, min(error_limit, row[0] - position))
-            current = row[2] + self.defaults_hand["ki"][idx] * error
-            limit = SINGLE_MOTOR_INTEGRAL_LIMIT_A
+        if self._feedback_observer is not None and self._last_published_command is not None:
+            self._feedback_observer(now, self._last_published_command, self.latest_feedback)
+
+    def _update_position_integral_locked(self):
+        error_limit = SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG
+        dt = None
+        if self.use_time_integral:
+            previous = self._integral_feedback_ts
+            self._integral_feedback_ts = self.last_feedback_ts
+            dt = self.last_feedback_ts - previous if previous is not None else 0.0
+
+        for motor_id, limit in self._position_integral_limits.items():
+            idx = motor_id - 1
+            row = self.command_matrix[idx]
+            sample = self.latest_feedback[idx]
+            if sample.pos is None or sample.error != 0:
+                row[2] = 0.0
+                self._integral_feedback_ts = None
+                continue
+            error = max(-error_limit, min(error_limit, row[0] - sample.pos))
+            gain = self.defaults_hand["ki"][idx]
+            if dt is not None:
+                active = self._position_ramp
+                ramp = active[1] if active is not None and active[0] == idx else None
+                pair = getattr(self, "_pair_motion", None)
+                if pair is not None and motor_id in PAIR_IDS:
+                    ramp = pair.ramp
+                if ramp is not None:
+                    sample.ramp_phase = ramp.phase()
+                    if active is not None:
+                        sample.planned_vel_deg_s = ramp.planned_vel_deg_s
+                if not 0.0 < dt <= INTEGRAL_MAX_INTERVAL_SEC:
+                    sample.updated_integral_a = row[2]  # The held value is still the arrival compensation.
+                    continue
+                final_ki = gain * INTEGRAL_REFERENCE_HZ
+                if ramp is not None and ramp.motion_ki is not None:
+                    # Scheme B replaces error weighting. Keep the same error and current limits.
+                    effective_ki = ramp.scheduled_ki(final_ki)
+                else:
+                    fraction = min(1.0, (error_limit - abs(error)) / (error_limit - INTEGRAL_FULL_ERROR_DEG))
+                    weight = self.integral_min_weight + (1.0 - self.integral_min_weight) * fraction
+                    # Scheme C changes only the gain opposing existing integral current.
+                    sample.fast_release = (ramp is not None and ramp.release_ki is not None
+                                           and final_ki > 0 and row[2] * error < 0)
+                    # Only schedule accumulation. C3 release takes precedence, even with zero phase Ki.
+                    accumulation_ki = final_ki
+                    if ramp is not None and ramp.phase_ki is not None:
+                        accumulation_ki = ramp.phase_ki.get(sample.ramp_phase, final_ki)
+                    effective_ki = (ramp.release_ki if sample.fast_release else accumulation_ki) * weight
+                sample.effective_ki = effective_ki
+                increment = effective_ki * error * dt
+                if sample.fast_release and abs(increment) >= abs(row[2]):
+                    # Build opposite compensation only on a later sample at normal Ki.
+                    increment = -row[2]
+                    sample.release_clamped = True
+            else:
+                increment = gain * error
+            current = row[2] + increment
             row[2] = max(-limit, min(limit, current))
-            return
-        row[2] = 0.0
+            sample.updated_integral_a = row[2]
 
     def _update_absolute_zero_locked(self, motors):
         zero_feedback = self._zero_feedback
+        if isinstance(zero_feedback, FourFingerZero) and zero_feedback.stop_reason:
+            return
+        previous = self._integral_feedback_ts
+        self._integral_feedback_ts = self.last_feedback_ts
+        dt = self.last_feedback_ts - previous if previous is not None else 0.0
+        prior_samples = zero_feedback.motors
         zero_feedback.record(
             (fb.pos, getattr(motors[i], "error", None) if i < len(motors) else None)
             for i, fb in enumerate(self.latest_feedback)
         )
-        for row, (position, error) in zip(self.command_matrix, zero_feedback.motors, strict=True):
+        if isinstance(zero_feedback, ProfiledZero):
+            zero_feedback.integrate(self.command_matrix, dt, prior_samples)
+            if isinstance(zero_feedback, FourFingerZero):
+                zero_feedback.protect(self.command_matrix, self.latest_feedback, self.last_feedback_ts)
+                if zero_feedback.shallow_release and not zero_feedback.stop_reason:
+                    before = len(zero_feedback.released)
+                    zero_feedback.update_shallow_release(self.command_matrix, self.latest_feedback)
+                    if before and not zero_feedback.released:
+                        self._command_sent = False
+            return
+        for i, (position, error) in enumerate(zero_feedback.motors):
+            row = self.command_matrix[i]
             if position is None or error != 0:
                 row[2] = 0.0
                 continue
-            current = row[2] - POSITION_INTEGRAL_GAIN * position
+            if not 0 < dt <= INTEGRAL_MAX_INTERVAL_SEC:
+                continue
+            prior_position, prior_error = prior_samples[i]
+            if prior_position is None or prior_error != 0:
+                continue
+            current = row[2] - ZERO_KI * position * dt
             row[2] = max(-ZERO_INTEGRAL_LIMIT, min(ZERO_INTEGRAL_LIMIT, current))
 
     def _publish_cb(self):
         with self._lock:
+            if isinstance(self._zero_feedback, ProfiledZero):
+                self._zero_feedback.advance(self.command_matrix, time.monotonic(), self.last_feedback_ts)
+            elif self._pair_motion is not None:
+                self._pair_motion.advance(self.command_matrix, time.monotonic(), self.last_feedback_ts)
+            elif self._position_ramp is not None:
+                idx, ramp = self._position_ramp
+                row = self.command_matrix[idx]
+                now = time.monotonic()
+                sample_ts = self.last_feedback_ts
+                fb = self.latest_feedback[idx]
+                if fb.pos is None or fb.error != 0 or now - sample_ts > FEEDBACK_STALE_SEC:
+                    sample_ts = ramp.last_sample
+                row[0] = ramp.advance(now, sample_ts, max_step_sec=self.control_period_sec)
+                row[1] = ramp.velocity_ff_scale * ramp.planned_vel_deg_s
             matrix = [row[:] for row in self.command_matrix]
             self._command_sent = True
 
@@ -1269,6 +2026,12 @@ class MotorPositionTestNode(Node):
         msg.pretightenforce.torque = 0.0
         msg.pretightenforce.ms = 0
         self.publisher.publish(msg)
+        if self._feedback_observer is not None or self._publish_observer is not None:
+            previous = self._last_published_command
+            sequence = 1 if previous is None else previous[0] + 1
+            self._last_published_command = (sequence, time.monotonic(), matrix)
+            if self._publish_observer is not None:
+                self._publish_observer(*self._last_published_command)
 
     def _watchdog_cb(self):
         with self._lock:
@@ -1277,7 +2040,11 @@ class MotorPositionTestNode(Node):
             if time.monotonic() - self.last_feedback_ts > FEEDBACK_STALE_SEC:
                 self.feedback_stale = True
                 if any(any(row) for row in self.command_matrix):
-                    self._set_command_matrix_locked(self._build_idle_tension_matrix())
+                    if self._pair_motion is not None:
+                        self._pair_motion.status = "feedback_stale"
+                        self._set_command_matrix_locked([[0.] * 5 for _ in range(MOTOR_COUNT)])
+                    else:
+                        self._set_command_matrix_locked(self._build_idle_tension_matrix())
 
     def wait_feedback(self, timeout_sec: float):
         start = time.monotonic()
@@ -1350,26 +2117,76 @@ class MotorPositionTestNode(Node):
             return [fb.pos for fb in self.latest_feedback]
 
     def all_motor_feedback(self):
-        with self._lock:
-            return [
-                MotorFeedback(pos=fb.pos, vel=fb.vel, tor=fb.tor, kp=fb.kp, kd=fb.kd)
-                for fb in self.latest_feedback
-            ]
+        return self.get_all_motor_feedback_sample()[0]
 
-    def _set_command_matrix_locked(self, matrix, active_motor_id=None):
+    def get_all_motor_feedback_sample(self):
+        with self._lock:
+            return [copy.copy(fb) for fb in self.latest_feedback], self.last_feedback_ts
+
+    def _set_command_matrix_locked(self, matrix):
+        self._payout_limits_deg = {}
+        self._flexor_payouts = []
+        self.flexor_stop_reason = ""
         self.command_matrix = matrix
-        self.active_motor_id = active_motor_id
         self._zero_feedback = None
         self._command_sent = False
-        self._integrate_single_position = False
+        self._position_integral_limits = {}
+        self._position_ramp = None
+        self._pair_motion = None
+        self._integral_feedback_ts = None
 
-    def start_absolute_zero(self):
+    def start_absolute_zero(self, *, tolerance_deg=None, confirm_motor_ids=None, profile=None, ramp_limits=None):
+        profile = _zero_profile(self, profile, confirm_motor_ids)
+        if profile == "C":
+            profile, ramp_limits = "R1", C_ZERO_RAMP_LIMITS
+        if ramp_limits is not None and not (profile == "R1"
+                                            and self.four_finger_zero_limit is not None and self.flexor_release_resume):
+            raise ValueError("限速 R1 需要四指释放恢复与停滞保护")
+        if tolerance_deg is None:
+            tolerance_deg = _default_zero_tolerance(self, profile)
         with self._lock:
-            if self._zero_feedback is None:
-                self._set_command_matrix_locked([[0.0, 0.0, 0.0, ZERO_KP, ZERO_KD] for _ in range(MOTOR_COUNT)])
-                self._zero_feedback = ZeroFeedback()
+            if profile != "R0":
+                limit = getattr(self, "four_finger_zero_limit", None)
+                if profile in ("PD", "R1") and limit is not None:
+                    feedback = FourFingerZero(self.latest_feedback, tolerance_deg, limit, mode=profile, hand=self.hand,
+                                              ramp_limits=ramp_limits, confirm_motor_ids=confirm_motor_ids)
+                else:
+                    feedback = ProfiledZero(profile, self.latest_feedback, tolerance_deg, hand=self.hand,
+                                            confirm_motor_ids=confirm_motor_ids)
+                matrix = [[pos, 0., 0., ZERO_KP, ZERO_KD] for pos in feedback.starts]
+                release = getattr(self, "flexor_release_resume", False)
+                if profile == "R1" and (release or getattr(self, "flexor_pd_hold", False)):
+                    feedback.release_on_arrival = release
+                    # The older pure-PD comparison remains index-only.
+                    extensors = feedback.zero_groups if release else (HAND_MOTOR_MAP[self.hand]["index"]["extensor"],)
+                    for ext in extensors:
+                        feedback.pd_on_arrival.update(feedback.zero_groups[ext])
+                        if release or getattr(self, "flexor_pd_resume", False):
+                            feedback.extensor_windows[ext] = deque(maxlen=ZERO_STABLE_FRAMES)
+                    feedback.pd_holding = {mid for mid in feedback.pd_on_arrival
+                                           if abs(self.latest_feedback[mid - 1].pos) <= tolerance_deg}
+                    if release:
+                        for mid in feedback.pd_holding:
+                            matrix[mid - 1] = [0.] * 5
+                if profile == "R1" and getattr(self, "delay_deep_flexion", False) and self.hand == "right":
+                    feedback.delay_deep_flexion = True
+                    feedback.motors = tuple((fb.pos, fb.error) for fb in self.latest_feedback)
+                extensor_kd = getattr(self, "zero_extensor_kd", ZERO_KD)
+                if profile in ("PD", "R1") and extensor_kd != ZERO_KD:
+                    for mid in ASSIST_DURATION_CATEGORY[self.hand]["extensor"]:
+                        matrix[mid - 1][4] = extensor_kd
+                if isinstance(feedback, FourFingerZero) and getattr(self, "shallow_release", False):
+                    feedback.shallow_release = True
+                    feedback.update_shallow_release(matrix, self.latest_feedback)
+                self._set_command_matrix_locked(matrix)
             else:
-                self._zero_feedback.consecutive = 0
+                feedback = ZeroFeedback(tolerance_deg, motor_ids=confirm_motor_ids)
+                if self._zero_feedback is None or isinstance(self._zero_feedback, ProfiledZero):
+                    self._set_command_matrix_locked([[0.0, 0.0, 0.0, ZERO_KP, ZERO_KD] for _ in range(MOTOR_COUNT)])
+                else:
+                    feedback.motors = self._zero_feedback.motors
+            self._integral_feedback_ts = None
+            self._zero_feedback = feedback
 
     def absolute_zero_feedback(self):
         with self._lock:
@@ -1381,9 +2198,13 @@ class MotorPositionTestNode(Node):
 
     def set_all_zero_output(self):
         with self._lock:
+            previous = self.command_matrix
             self._set_command_matrix_locked([[0.0] * 5 for _ in range(MOTOR_COUNT)])
+            return previous
 
-    def set_idle_tension_with_overrides(self, overrides: dict[int, list]):
+    def set_idle_tension_with_overrides(self, overrides: dict[int, list], *,
+                                        integral_limits: dict[int, float] | None = None,
+                                        moving_flexor=None):
         with self._lock:
             matrix = self._build_idle_tension_matrix()
             for override_motor_id, row in overrides.items():
@@ -1397,37 +2218,62 @@ class MotorPositionTestNode(Node):
                     float(row[3]),
                     float(row[4]),
                 ]
+            limits = dict(integral_limits or {})
+            for motor_id, limit in limits.items():
+                idx = motor_id - 1
+                if motor_id not in overrides or not 1 <= motor_id <= MOTOR_COUNT or matrix[idx][3] <= 0.0:
+                    raise ValueError("An integral motor must have a position override with positive KP")
+                if not math.isfinite(limit) or not 0.0 < limit <= SINGLE_MOTOR_INTEGRAL_LIMIT_A:
+                    raise ValueError("Invalid position integral current limit")
+                current = self.command_matrix[idx][2] if motor_id in self._position_integral_limits else matrix[idx][2]
+                matrix[idx][2] = max(-limit, min(limit, current))
             self._set_command_matrix_locked(matrix)
+            self._position_integral_limits = limits
+            if moving_flexor is not None:
+                self._arm_flexor_locked(moving_flexor, matrix[moving_flexor - 1][0], overrides)
 
     def set_watchdog_fallback_enabled(self, enabled: bool):
         with self._lock:
             self.watchdog_fallback_enabled = bool(enabled)
 
+    def set_motor_tension_current(self, motor_id: int, current: float):
+        with self._lock:
+            matrix = self.command_matrix.copy()
+            matrix[motor_id - 1] = [0.0, 0.0, float(current), 0.0, 0.0]
+            self._set_command_matrix_locked(matrix)
+
     def set_single_motor_position_target(
-        self, motor_id: int, target_pos: float, overrides: dict[int, list] | None = None, *, moving: bool = False
+        self, motor_id: int, target_pos: float, overrides: dict[int, list] | None = None, *,
+        moving: bool = False, ramp: PositionRamp | None = None,
+        antagonist_current_a: float = ANTAGONIST_RELEASE_CURRENT_A,
+        payout_limits_deg: dict[int, float] | None = None,
     ):
         idx = motor_id - 1
         with self._lock:
             active_tor = 0.0
+            velocity = 0.0 if ramp is not None else float(self.defaults_hand["vel"][idx])
             if moving:
                 matrix = [[0.0] * 5 for _ in range(MOTOR_COUNT)]
-                self._apply_antagonist_release_current(matrix, motor_id)
-                overrides = None
+                self._apply_antagonist_release_current(matrix, motor_id, antagonist_current_a)
             else:
                 matrix = [[0.0, 0.0, ARRIVED_TENSION_CURRENT_A, 0.0, 0.0] for _ in range(MOTOR_COUNT)]
                 if (
-                    self._integrate_single_position
-                    and self.active_motor_id == motor_id
+                    motor_id in self._position_integral_limits
                     and self.command_matrix[idx][0] == target_pos
                 ):
                     active_tor = self.command_matrix[idx][2]
+                    if self._position_ramp is not None:
+                        velocity = 0.0
             matrix[idx] = [
                 float(target_pos),
-                float(self.defaults_hand["vel"][idx]),
+                velocity,
                 active_tor,
                 float(self.defaults_hand["kp"][idx]),
                 float(self.defaults_hand["kd"][idx]),
             ]
+            if not moving and motor_id in FLEXOR_MOTOR_IDS_BY_HAND[self.hand]:
+                for ext in _get_antagonist_motors(self.hand, motor_id):
+                    matrix[ext - 1][2] = TENSION_CURRENT_A
             for override_motor_id, row in (overrides or {}).items():
                 if override_motor_id < 1 or override_motor_id > MOTOR_COUNT:
                     continue
@@ -1439,8 +2285,17 @@ class MotorPositionTestNode(Node):
                     float(row[3]),
                     float(row[4]),
                 ]
-            self._set_command_matrix_locked(matrix, motor_id)
-            self._integrate_single_position = moving
+            self._set_command_matrix_locked(matrix)
+            if moving:
+                if ramp is not None:
+                    self._position_ramp = (idx, ramp)
+                    matrix[idx][0] = ramp.target if ramp.direct_position else ramp.start
+                self._position_integral_limits = {motor_id: SINGLE_MOTOR_INTEGRAL_LIMIT_A}
+                self._arm_flexor_locked(motor_id, target_pos, overrides)
+                if payout_limits_deg:
+                    self._payout_limits_deg = dict(payout_limits_deg)
+                    _cut_limited_payout(matrix, self.latest_feedback, self._payout_limits_deg)
+            return matrix[idx][2]
 
     def set_all_zero_control(self):
         with self._lock:
@@ -1475,8 +2330,8 @@ class MotorPositionTestNode(Node):
                     float(target_f),
                     float(self.defaults_hand["vel"][i]),
                     float(self.defaults_hand["tor_active"][i]),
-                    float(self.defaults_hand["kp"][i]),
-                    float(self.defaults_hand["kd"][i]),
+                    float(self.defaults_hand.get("replay_kp", self.defaults_hand["kp"])[i]),
+                    float(self.defaults_hand.get("replay_kd", self.defaults_hand["kd"])[i]),
                 ]
             )
         with self._lock:
@@ -2213,7 +3068,7 @@ def _apply_antagonist_assist_phase(node: MotorPositionTestNode, motor_id: int, t
 def _prompt_select_motor():
     while True:
         raw = input(
-            "选择电机编号(1-28)，输入 h 记录快照，replay 按索引回放快照，"
+            "选择电机编号(1-28)，右手输入 1,16 同步深屈，输入 h 记录快照，replay 按索引回放快照，"
             "r 记录一条状态CSV，z 全部回0，x 退出: "
         ).strip().lower()
         if raw in ("x", "quit", "exit"):
@@ -2226,6 +3081,8 @@ def _prompt_select_motor():
             return "record_once", None
         if raw in ("z", "zero"):
             return "zero", None
+        if raw.replace("，", ",").replace(",", " ").split() == ["1", "16"]:
+            return "pair", None
         try:
             mid = int(raw)
         except ValueError:
@@ -2485,40 +3342,242 @@ def _execute_replay_snapshot(
     }
 
 
-def _execute_single_motor_to_target(node: MotorPositionTestNode, motor_id: int, target_pos: float):
+class SingleMotorHold:
+    """Shared fixed-duration arrival protocol for testing, collection and hold comparisons."""
+
+    def __init__(self, motor_id, target, strategy=DEFAULT_HOLD_STRATEGY, tolerance_deg=ARRIVAL_POS_TOL,
+                 *, trim_limit_a=SETTLE_TRIM_LIMIT_A):
+        if strategy not in HOLD_STRATEGIES:
+            raise ValueError(f"未知收线策略 {strategy}")
+        self.motor_id = motor_id
+        self.target = target
+        self.strategy = strategy
+        self.tolerance_deg = tolerance_deg
+        self.trim_limit_a = trim_limit_a
+
+    def start(self, node, overrides=None):
+        tension = {mid: [0., 0., TENSION_CURRENT_A, 0., 0.] for mid in range(1, MOTOR_COUNT + 1)}
+        tension.update(overrides or {})
+        self.start_window()
+        if self.strategy == "T0":
+            node.set_idle_tension_with_overrides(tension)
+            self.initial = None
+        else:
+            del tension[self.motor_id]
+            self.initial = node.set_single_motor_position_target(self.motor_id, self.target, overrides=tension)
+        self.current = self.initial
+        return self.initial
+
+    def start_window(self):
+        # Staged shallow flexion starts its full window once the deep flexor joins.
+        self.started_at = time.monotonic()
+        self.freeze_at = self.started_at + TENSION_SEC - FROZEN_HOLD_SEC
+        self.hold_max_error_deg = 0.
+        self.last_trim_ts = None
+
+    def update(self, node, ts, error):
+        if self.strategy != "T2" or ts < self.started_at + SETTLE_TENSION_SEC or ts >= self.freeze_at:
+            return
+        if self.last_trim_ts is not None and ts <= self.last_trim_ts:
+            return
+        dt = ts - self.last_trim_ts if self.last_trim_ts is not None else 0.
+        self.last_trim_ts = ts
+        if not 0 < dt <= INTEGRAL_MAX_INTERVAL_SEC or time.monotonic() - ts > INTEGRAL_MAX_INTERVAL_SEC:
+            return
+        if abs(error) <= min(SETTLE_ERROR_DEG, self.tolerance_deg):
+            return
+        limit = SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG
+        change = SETTLE_KI * max(-limit, min(limit, error)) * dt
+        lower = max(-SINGLE_MOTOR_INTEGRAL_LIMIT_A, self.initial - self.trim_limit_a)
+        upper = min(SINGLE_MOTOR_INTEGRAL_LIMIT_A, self.initial + self.trim_limit_a)
+        with node._lock:
+            if time.monotonic() >= self.freeze_at:
+                return
+            idx = self.motor_id - 1
+            command = node.command_matrix[idx]
+            if command[0] != self.target or command[3] != node.defaults_hand["kp"][idx] or command[3] <= 0:
+                raise RuntimeError("T2 主动电机已退出位置保持，停止微调")
+            self.current = max(lower, min(upper, self.current + change))
+            command[2] = self.current
+
+
+def checked_feedback(node, stage):
+    feedback, received_at = node.get_all_motor_feedback_sample()
+    if time.monotonic() - received_at > FEEDBACK_STALE_SEC:
+        raise RuntimeError(f"{stage}期间反馈超时")
+    invalid = [mid for mid, fb in enumerate(feedback, start=1)
+               if fb.pos is None or not math.isfinite(fb.pos) or fb.error != 0]
+    if len(feedback) != MOTOR_COUNT or invalid:
+        raise RuntimeError(f"{stage}期间电机反馈无效或有故障，反馈共 {len(feedback)} 路，异常通道 {invalid}")
+    return feedback, received_at
+
+
+def wait_for_tension(node, hold=None, *, duration_sec=TENSION_SEC):
+    deadline = (hold.started_at if hold else time.monotonic()) + duration_sec
+    while rclpy.ok():
+        feedback, ts = checked_feedback(node, "张紧")
+        if hold is not None and ts >= hold.freeze_at:
+            error = abs(hold.target - feedback[hold.motor_id - 1].pos)
+            hold.hold_max_error_deg = max(hold.hold_max_error_deg, error)
+        if ts >= deadline:
+            return feedback, ts
+        if hold is not None:
+            hold.update(node, ts, hold.target - feedback[hold.motor_id - 1].pos)
+        time.sleep(CONTROL_PERIOD_SEC if hold else LEGACY_CONTROL_PERIOD_SEC)
+    raise RuntimeError("ROS 已关闭，停止张紧")
+
+
+def _settle_after_tension(node, motor_id, target, initial, tolerance, check_feedback):
+    """Trim the held command using fresh samples only. The motion integrator is already off."""
+    start = time.monotonic()
+    previous = None
+    stable_since = None
+    current = initial
+    lower = max(-SINGLE_MOTOR_INTEGRAL_LIMIT_A, initial - SETTLE_TRIM_LIMIT_A)
+    upper = min(SINGLE_MOTOR_INTEGRAL_LIMIT_A, initial + SETTLE_TRIM_LIMIT_A)
+    while time.monotonic() - start < SETTLE_TIMEOUT_SEC:
+        time.sleep(CONTROL_PERIOD_SEC)
+        if check_feedback is not None:
+            check_feedback()
+        if node.is_feedback_stale():
+            return "feedback_stale", current
+        fb, ts = node.get_motor_feedback_sample(motor_id)
+        if fb.pos is None or fb.error != 0:
+            return "feedback_invalid", current
+        if ts < start + SETTLE_TENSION_SEC or ts == previous:
+            continue
+        dt = ts - previous if previous is not None else 0.0
+        previous = ts
+        if not 0 < dt <= INTEGRAL_MAX_INTERVAL_SEC:
+            stable_since = None
+            continue
+        error = target - fb.pos
+        if abs(error) <= min(SETTLE_ERROR_DEG, tolerance):
+            if stable_since is None:
+                stable_since, low, high = ts, fb.pos, fb.pos
+            low, high = min(low, fb.pos), max(high, fb.pos)
+            if high - low > SETTLE_SPAN_DEG:
+                stable_since, low, high = ts, fb.pos, fb.pos
+            elif ts - stable_since >= SETTLE_STABLE_SEC:
+                return "reached", current
+            continue
+        stable_since = None
+        limit = SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG
+        error = min(limit, max(-limit, error))
+        current = min(upper, max(lower, current + SETTLE_KI * error * dt))
+        with node._lock:
+            node.command_matrix[motor_id - 1][2] = current
+    return "settle_timeout", current
+
+
+def _execute_single_motor_to_target(node: MotorPositionTestNode, motor_id: int, target_pos: float, *,
+                                    on_reached=None, moving_overrides=None, tolerance_deg=ARRIVAL_POS_TOL,
+                                    check_feedback=None, on_tension=None, speed_deg_s=SINGLE_MOTOR_SPEED_DEG_S,
+                                    accel_deg_s2=SINGLE_MOTOR_ACCEL_DEG_S2, motion_ki=None, release_ki=None,
+                                    velocity_ff_scale=SINGLE_MOTOR_VELOCITY_FF_SCALE, phase_ki=None,
+                                    antagonist_current_a=ANTAGONIST_RELEASE_CURRENT_A, direct_position=False,
+                                    payout_limits_deg=None):
     start = time.monotonic()
     result = "feedback_stale"
     last_err = None
+    reached_pos = None
+    held_current = None
+    ramp = None
+    if motor_id in FLEXOR_MOTOR_IDS_BY_HAND[node.hand]:
+        tolerance_deg = min(tolerance_deg, INTERACTIVE_ARRIVAL_TOL_DEG)
+    arrival_current = arrival_sec = arrival_feedback_ts = settled_pos = None
+    confirmation_span = None
+    previous = None
     node.set_watchdog_fallback_enabled(False)
     try:
         if not node.is_feedback_stale():
-            node.set_single_motor_position_target(motor_id, target_pos, moving=True)
+            # Collection callbacks and auxiliary motors do not change the active motor's trajectory.
+            initial = node.get_motor_feedback(motor_id)
+            if (initial.pos is None or not math.isfinite(initial.pos) or initial.error != 0
+                    or not math.isfinite(target_pos)):
+                raise RuntimeError(f"M{motor_id:02d} 起点反馈或目标无效，取消运动")
+            ramp = PositionRamp(initial.pos, target_pos, speed_deg_s=speed_deg_s,
+                                accel_deg_s2=accel_deg_s2, motion_ki=motion_ki, release_ki=release_ki,
+                                velocity_ff_scale=velocity_ff_scale, phase_ki=phase_ki,
+                                direct_position=direct_position)
+            timeout = SINGLE_MOTOR_TIMEOUT_SEC + ramp.duration
+            node.set_single_motor_position_target(motor_id, target_pos, moving=True, ramp=ramp,
+                                                  overrides=moving_overrides, antagonist_current_a=antagonist_current_a,
+                                                  payout_limits_deg=payout_limits_deg)
             _, last_sample_time = node.get_motor_feedback_sample(motor_id)
             ok_frames = 0
             result = "timeout"
-            while time.monotonic() - start < SINGLE_MOTOR_TIMEOUT_SEC:
+            while time.monotonic() - start < timeout:
+                if check_feedback is not None:
+                    check_feedback()
                 if node.is_feedback_stale():
                     result = "feedback_stale"
                     break
-                fb, sample_time = node.get_motor_feedback_sample(motor_id)
+                check_flexor_stop(node)
+                if moving_overrides:
+                    feedback, sample_time = node.get_all_motor_feedback_sample()
+                    invalid = [mid for mid in (motor_id, *moving_overrides)
+                               if feedback[mid - 1].pos is None or feedback[mid - 1].error != 0]
+                    if invalid:
+                        raise RuntimeError(f"辅助位控期间反馈无效或有故障，通道 {invalid}")
+                    fb = feedback[motor_id - 1]
+                else:
+                    fb, sample_time = node.get_motor_feedback_sample(motor_id)
                 if sample_time > last_sample_time:
                     last_sample_time = sample_time
-                    last_err = abs(fb.pos - target_pos) if fb.pos is not None else None
-                    ok_frames = ok_frames + 1 if last_err is not None and last_err <= ARRIVAL_POS_TOL else 0
+                    valid = fb.pos is not None and fb.error == 0
+                    last_err = abs(fb.pos - target_pos) if valid else None
+                    target_ts = ramp.first_command_ts if direct_position else ramp.final_ts
+                    final = target_ts is not None and sample_time >= target_ts
+                    ok_frames = ok_frames + 1 if final and last_err is not None and last_err <= tolerance_deg else 0
+                    if ok_frames == 1:
+                        first_confirmed_ts = sample_time
                     if ok_frames >= ARRIVAL_CONFIRM_FRAMES:
-                        node.set_single_motor_position_target(motor_id, target_pos)
+                        confirmation_span = sample_time - first_confirmed_ts
+                        reached_pos = fb.pos
+                        arrival_feedback_ts = sample_time
+                        arrival_sec = time.monotonic() - start
+                        if on_reached is None:
+                            held_current = node.set_single_motor_position_target(motor_id, target_pos)
+                            arrival_current = held_current
+                            if (getattr(node, "use_time_integral", False) and SETTLE_KI > 0
+                                    and node.defaults_hand["ki"][motor_id - 1] > 0):
+                                if on_tension is not None:
+                                    on_tension()
+                                result, held_current = _settle_after_tension(
+                                    node, motor_id, target_pos, held_current, tolerance_deg, check_feedback
+                                )
+                                settled_pos = node.get_motor_feedback(motor_id).pos
+                                last_err = abs(target_pos - settled_pos) if settled_pos is not None else None
+                                break
+                        else:
+                            arrival_current = fb.updated_integral_a
+                            held_current = on_reached()
                         result = "reached"
                         break
                 time.sleep(CONTROL_PERIOD_SEC)
+            # A guard can trip during the final sleep. Releasing output clears its reason.
+            if result == "timeout":
+                check_flexor_stop(node)
     finally:
         if result != "reached":
-            node.set_all_zero_output()
+            previous = node.set_all_zero_output()
         node.set_watchdog_fallback_enabled(True)
 
     return {
         "result": result,
         "target_pos": float(target_pos),
         "position_error": last_err,
+        "reached_pos": reached_pos,
+        "arrival_integral_a": arrival_current,
+        "arrival_feedback_ts": arrival_feedback_ts,
+        "arrival_sec": arrival_sec,
+        "planned_peak_deg_s": ramp.speed if ramp else None,
+        "planned_duration_sec": ramp.duration if ramp else None,
+        "confirmation_span_sec": confirmation_span,
+        "settled_pos": settled_pos,
+        "held_current_a": held_current,
+        "timeout_integral_a": previous[motor_id - 1][2] if result in ("timeout", "settle_timeout") and previous else None,
         "elapsed_sec": float(time.monotonic() - start),
         "post_fb": node.get_motor_feedback(motor_id),
     }
@@ -2657,23 +3716,79 @@ def _execute_replay_all_zero(node: MotorPositionTestNode):
     return result
 
 
-def _execute_all_zero(node: MotorPositionTestNode, *, release=False):
-    print("开始全部回0，目标绝对位置 0°。")
+def _zero_profile(node, profile, confirm_motor_ids):
+    # Ring-only startup checks a subset of channels and keeps the original confirmation protocol.
+    if profile is None:
+        return getattr(node, "zero_profile", DEFAULT_ZERO_PROFILE) if confirm_motor_ids is None else "R0"
+    return profile
+
+
+def _default_zero_tolerance(node, profile):
+    return getattr(node, "zero_tolerance_deg", ZERO_TOLERANCE_DEG) if profile in ("R1", "C") else ZERO_TOLERANCE_DEG
+
+
+ZERO_HOLD_ERRORS = {
+    "hold_outside": "保持期间电机超差或反馈异常",
+    "hold_unstable": "保持结束时未通过稳定性检查",
+}
+
+
+def _execute_all_zero(node: MotorPositionTestNode, *, release=False, check_feedback=None, profile=None,
+                      tolerance_deg=None, confirm_motor_ids=None, ramp_limits=None, timeout_sec=ZERO_TIMEOUT_SEC,
+                      raise_on_stall=False):
+    profile = _zero_profile(node, profile, confirm_motor_ids)
+    if tolerance_deg is None:
+        tolerance_deg = _default_zero_tolerance(node, profile)
+    feedback = ZeroFeedback(tolerance_deg, motor_ids=confirm_motor_ids)
+    confirmations = ZERO_CONFIRMATIONS if profile == "R0" else ZERO_STABLE_FRAMES
+    scope = "全手" if len(feedback.motor_ids) == MOTOR_COUNT else "、".join(f"M{mid:02d}" for mid in feedback.motor_ids)
+    print(f"开始全部回0（{profile}），目标绝对位置 0°，检查 {scope}，到位容差 ±{tolerance_deg:g}°。")
+    if profile == "C":
+        speed, accel = C_ZERO_RAMP_LIMITS
+        print(f"C 组同步轨迹 {speed:g}°/s、{accel:g}°/s²，R1 积分补偿。")
+    release_flexors = profile in ("R1", "C") and getattr(node, "flexor_release_resume", False)
+    if release_flexors:
+        print(f"{node.hand} 四指屈肌各自进入 ±{tolerance_deg:g}° 或连续有效反馈跨过 0° 后完全释放，各指伸肌稳定到位后独立恢复本指 R1，"
+              f"{scope} 到位后保持检查 {FLEXOR_RELEASE_HOLD_SEC:g} 秒。")
+    # Combo collection uses a slower timer outside homing. Keep its movement rate.
+    restore_period = None
+    if release_flexors and node.control_period_sec != CONTROL_PERIOD_SEC:
+        restore_period = node.publish_timer.timer_period_ns
+        node.publish_timer.timer_period_ns = round(CONTROL_PERIOD_SEC * 1e9)
+    hold_deadline = None
     start = time.monotonic()
     result = "feedback_stale"
-    feedback = ZeroFeedback()
     node.set_watchdog_fallback_enabled(False)
     try:
         if rclpy.ok() and not node.is_feedback_stale():
-            node.start_absolute_zero()
+            options = {"ramp_limits": ramp_limits} if ramp_limits is not None else {}
+            node.start_absolute_zero(tolerance_deg=tolerance_deg, confirm_motor_ids=feedback.motor_ids,
+                                     profile=profile, **options)
             while rclpy.ok():
                 feedback = node.absolute_zero_feedback()
                 if node.is_feedback_stale():
                     break
-                if feedback.consecutive >= ZERO_CONFIRMATIONS:
-                    result = "reached"
+                if check_feedback is not None:
+                    check_feedback()
+                if isinstance(feedback, FourFingerZero) and feedback.stop_reason:
+                    result = "guard_stop"
                     break
-                if time.monotonic() - start >= ZERO_TIMEOUT_SEC:
+                now = time.monotonic()
+                if hold_deadline is not None:
+                    # Motion toward zero can temporarily widen the stability window.
+                    if any(not feedback.at_zero(*feedback.motors[mid - 1]) for mid in feedback.motor_ids):
+                        result = "hold_outside"
+                        break
+                    if now >= hold_deadline:
+                        result = "reached" if feedback.consecutive >= confirmations else "hold_unstable"
+                        break
+                elif feedback.consecutive >= confirmations:
+                    if not release_flexors:
+                        result = "reached"
+                        break
+                    hold_deadline = now + FLEXOR_RELEASE_HOLD_SEC
+                    print(f"{scope} 到位（{now - start:.2f}s），开始保持检查。")
+                elif now - start >= timeout_sec:
                     result = "timeout"
                     break
                 time.sleep(CONTROL_PERIOD_SEC)
@@ -2687,27 +3802,76 @@ def _execute_all_zero(node: MotorPositionTestNode, *, release=False):
                 time.sleep(ZERO_OUTPUT_RELEASE_SEC)
         finally:
             node.set_watchdog_fallback_enabled(True)
+            if restore_period is not None:
+                node.publish_timer.timer_period_ns = restore_period
 
     if result == "reached":
         action = "已释放输出，即将退出。" if release else "继续保持 0°。"
         print(f"绝对零位确认通过（{elapsed:.2f}s），{action}")
+    elif result in ZERO_HOLD_ERRORS:
+        print(f"{ZERO_HOLD_ERRORS[result]}，已释放输出。")
+    elif result == "guard_stop":
+        print(f"{feedback.stop_reason}，已释放输出。")
     elif result == "timeout":
         print(f"绝对零位确认超时（{elapsed:.2f}s），已释放输出。")
     else:
         print("全部回0中断：反馈已超时或 ROS 已关闭，已清除位置控制指令。")
     print(feedback.report())
+    if result == "guard_stop" and raise_on_stall and feedback.stalled:
+        raise MotorStall(feedback.stop_reason)
     return result
 
 
-def _print_motor_defaults(hand_defaults, motor_id: int):
+def _print_motor_defaults(hand_defaults, motor_id: int, velocity_ff_scale=None):
     idx = motor_id - 1
+    velocity = (f"配置值 {hand_defaults['vel'][idx]:g}" if velocity_ff_scale is None
+                else f"规划速度 × {velocity_ff_scale:g}")
+    release = ""
+    if INTERACTIVE_RELEASE_KI is not None and hand_defaults["ki"][idx] > 0:
+        release = f"释放Ki={INTERACTIVE_RELEASE_KI:g} A/(°·s)，快速释放到零截止, "
     print(
         f"默认参数 motor={motor_id}: "
-        f"vel={float(hand_defaults['vel'][idx])}, "
-        f"tor_active(ki)={float(hand_defaults['ki'][idx])} A/°/帧, "
+        f"vel={velocity}, "
+        f"tor_active={hand_defaults['ki'][idx]:g}, "
+        f"累积Ki={hand_defaults['ki'][idx] * INTEGRAL_REFERENCE_HZ:g} A/(°·s), {release}"
         f"kp={float(hand_defaults['kp'][idx])}, kd={float(hand_defaults['kd'][idx])}, "
         f"idle_tor={float(hand_defaults['tor'][idx])}"
     )
+
+
+def single_motor_limits(hand, motor_id):
+    """Use the flexor-cycle limits only on the six tested right-hand channels."""
+    if hand == "right" and motor_id in RIGHT_ZERO_FLEXORS:
+        return RIGHT_FLEXOR_SPEED_DEG_S, RIGHT_FLEXOR_ACCEL_DEG_S2
+    return SINGLE_MOTOR_SPEED_DEG_S, SINGLE_MOTOR_ACCEL_DEG_S2
+
+
+def _execute_interactive_target(node, motor_id, target, velocity_ff_scale, hold_strategy):
+    speed, accel = single_motor_limits(node.hand, motor_id)
+    hold = SingleMotorHold(motor_id, target, hold_strategy, INTERACTIVE_ARRIVAL_TOL_DEG)
+
+    def on_reached():
+        checked_feedback(node, "张紧前")
+        return hold.start(node)
+
+    start = time.monotonic()
+    result = _execute_single_motor_to_target(
+        node, motor_id, target, tolerance_deg=INTERACTIVE_ARRIVAL_TOL_DEG,
+        speed_deg_s=speed, accel_deg_s2=accel,
+        antagonist_current_a=INTERACTIVE_RELEASE_CURRENT_A[node.hand],
+        release_ki=INTERACTIVE_RELEASE_KI, velocity_ff_scale=velocity_ff_scale, on_reached=on_reached,
+    )
+    if result["result"] == "reached":
+        try:
+            feedback, _ = wait_for_tension(node, hold)
+        except (RuntimeError, KeyboardInterrupt):
+            node.set_all_zero_output()
+            raise
+        final = feedback[motor_id - 1]
+        result.update(post_fb=final, settled_pos=final.pos, held_current_a=hold.current,
+                      final_error_deg=abs(final.pos - target), hold_max_error_deg=hold.hold_max_error_deg,
+                      elapsed_sec=time.monotonic() - start)
+    return result
 
 
 def _run_interactive_loop(
@@ -2715,6 +3879,8 @@ def _run_interactive_loop(
     defaults_hand,
     snapshot_history: list[MotorSnapshot],
     snapshot_path: Path,
+    velocity_ff_scale=SINGLE_MOTOR_VELOCITY_FF_SCALE,
+    hold_strategy=DEFAULT_HOLD_STRATEGY,
 ):
     while True:
         act, motor_id = _prompt_select_motor()
@@ -2745,11 +3911,20 @@ def _run_interactive_loop(
             _execute_all_zero(node)
             continue
 
-        _print_motor_defaults(defaults_hand, motor_id)
+        paired = act == "pair"
+        if paired and node.hand != "right":
+            print("左手 M01、M16 不是这两条深屈肌，未启用双指模式。")
+            continue
+        selected = PAIR_IDS if paired else (motor_id,)
+        if paired:
+            print("右手 M01 + M16 双指模式，输入一个公共绝对目标（−600° 至 0°）。")
+            motor_id = "1,16"
+        for mid in selected:
+            _print_motor_defaults(defaults_hand, mid, None if paired else velocity_ff_scale)
 
         while True:
-            cur_fb = node.get_motor_feedback(motor_id)
-            _print_feedback("当前反馈", motor_id, cur_fb)
+            for mid in selected:
+                _print_feedback("当前反馈", mid, node.get_motor_feedback(mid))
 
             cmd_act, target_pos = _prompt_target_position()
             if cmd_act == "quit":
@@ -2782,15 +3957,35 @@ def _run_interactive_loop(
                 node.set_idle_tension()
                 break
 
-            result = _execute_single_motor_to_target(node, motor_id, target_pos)
+            if paired:
+                _execute_deep_flex_pair(node, target_pos)
+                continue
+            try:
+                result = _execute_interactive_target(node, motor_id, target_pos, velocity_ff_scale, hold_strategy)
+            except RuntimeError as exc:
+                print(f"单电机测试中止，{exc}，已将全部输出置 0。")
+                if not rclpy.ok():
+                    return
+                continue
             post_fb = result["post_fb"]
             print(
                 f"执行结果: {result['result']}, target_pos={result['target_pos']}, "
                 f"position_error={result['position_error']}, elapsed={result['elapsed_sec']:.2f}s"
             )
-            _print_feedback("停止后反馈", motor_id, post_fb)
+            _print_feedback("收线后反馈" if result["result"] == "reached" else "停止后反馈", motor_id, post_fb)
             if result["result"] == "reached":
-                print(f"主动电机保持目标位置，全部非主动电机以 {ARRIVED_TENSION_CURRENT_A:.2f} A 张紧。")
+                final_error = result["final_error_deg"]
+                status = "超差" if final_error > INTERACTIVE_ARRIVAL_TOL_DEG else "容差内"
+                active = ("主动电机纯电流张紧" if hold_strategy == "T0" else
+                          f"主动电机保持目标，冻结补偿 {result['held_current_a']:+.4f} A")
+                print(f"{hold_strategy} {active}，收线位移 {post_fb.pos - result['reached_pos']:+.3f}°，"
+                      f"最终绝对误差 {final_error:.3f}°（{status}）。")
+                if node.hand == "right" and motor_id in RIGHT_ZERO_FLEXORS and hold_strategy == "T2":
+                    worst = result["hold_max_error_deg"]
+                    print(f"T2 末秒采样最大绝对误差 {worst:.3f}°，"
+                          + ("超差" if worst > INTERACTIVE_ARRIVAL_TOL_DEG else "通过"))
+            elif result["result"] == "timeout":
+                print(f"到位超时，释放前积分补偿 {result['timeout_integral_a']:+.4f} A，已将全部输出置 0。")
             else:
                 print("未到位或异常，已将全部输出置 0。")
 
@@ -2805,7 +4000,14 @@ def _hold_zero_output_until_exit(node: MotorPositionTestNode):
 def _parse_args():
     parser = argparse.ArgumentParser(description="Single-motor position test for Y-hand.")
     parser.add_argument("--hand", required=True, choices=["left", "right"])
+    parser.add_argument("--hold-strategy", type=str.upper, choices=HOLD_STRATEGIES, default=DEFAULT_HOLD_STRATEGY,
+                        help="After single-motor arrival: T0 current, T1 frozen integral, T2 bounded trim (default).")
+    parser.add_argument("--velocity-ff-scale", type=float, default=SINGLE_MOTOR_VELOCITY_FF_SCALE,
+                        help="Interactive single-motor MIT velocity scale (0 to 1).")
     parser.add_argument("--defaults-path", default="", help="Path to motor defaults (JSON or legacy Python).")
+    parser.add_argument("--pretighten", action="store_true", help="Home and hold until interrupted.")
+    parser.add_argument("--zero-timeout", type=float, default=ZERO_TIMEOUT_SEC)
+    parser.add_argument("--zero-tolerance", type=float)
     parser.add_argument("--snapshot-path", default="")
     parser.add_argument("--cmd-topic", default="")
     parser.add_argument("--feedback-topic", default="")
@@ -2822,7 +4024,15 @@ def _parse_args():
         default="false",
         help="Legacy compatibility argument for single-motor tests.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.pretighten:
+        if args.zero_tolerance is None:
+            args.zero_tolerance = INTERACTIVE_ZERO_TOLERANCE_DEG[args.hand]
+        if any(not math.isfinite(v) or v <= 0 for v in (args.zero_timeout, args.zero_tolerance)):
+            parser.error("回零超时和容差必须为正有限数")
+    if not 0.0 <= args.velocity_ff_scale <= 1.0:
+        parser.error("--velocity-ff-scale 必须在 0 到 1 之间")
+    return args
 
 
 def _spin_node(node: Node):
@@ -2832,6 +4042,30 @@ def _spin_node(node: Node):
         return
     except KeyboardInterrupt:
         return
+
+
+def _pretighten(node, args):
+    """Start from released output and keep the confirmed C position until shutdown."""
+    ok, message = node.check_topic_safety(timeout_sec=12.)
+    if not ok:
+        raise RuntimeError(message)
+    if node.count_publishers(node.cmd_topic) != 1 or node.count_publishers(node.feedback_topic) != 1:
+        raise RuntimeError("预张紧需要唯一的指令和反馈发布者")
+    if not node.wait_feedback(timeout_sec=6.):
+        raise RuntimeError("预张紧未收到电机反馈")
+    checked_feedback(node, "预张紧启动")
+    node.publish_timer.reset()
+    status = _execute_all_zero(node, tolerance_deg=args.zero_tolerance, timeout_sec=args.zero_timeout,
+                               check_feedback=lambda: checked_feedback(node, "预张紧"))
+    if status != "reached":
+        raise RuntimeError(f"预张紧回零失败（{status}）")
+    node.set_watchdog_fallback_enabled(False)
+    while rclpy.ok():
+        checked_feedback(node, "预张紧保持")
+        feedback = node.absolute_zero_feedback()
+        if feedback.stop_reason:
+            raise RuntimeError(feedback.stop_reason)
+        time.sleep(CONTROL_PERIOD_SEC)
 
 
 def main():
@@ -2847,9 +4081,9 @@ def main():
         if args.snapshot_path
         else (script_dir / f"motor_position_snapshots_{args.hand}.json")
     )
-    snapshot_history = _load_snapshot_history(snapshot_path)
+    snapshot_history = [] if args.pretighten else _load_snapshot_history(snapshot_path)
     if defaults_path.suffix.lower() == ".json":
-        defaults = _load_defaults_from_json(defaults_path)
+        defaults = _load_defaults_from_json(defaults_path, single_motor=True)
     else:
         defaults = _load_defaults_from_py(defaults_path)
     defaults_hand = defaults[args.hand]
@@ -2867,17 +4101,26 @@ def main():
     if args.feedback_topic:
         feedback_topic = args.feedback_topic
     if _parse_bool_text(args.assist_enable, default=False):
-        print("旧版辅助开关仅供兼容，单电机控制使用固定拮抗放线电流。")
+        print("旧版辅助开关仅供兼容，单电机控制按肌肉配对规则执行。")
 
-    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
+    current_limit = zero_current_limit(defaults_path) if defaults_path.suffix.lower() == ".json" else .5
+    if args.pretighten:
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO if args.pretighten else SignalHandlerOptions.SIGTERM)
     node = MotorPositionTestNode(
         hand=args.hand,
         cmd_topic=cmd_topic,
         feedback_topic=feedback_topic,
         defaults_hand=runtime_defaults_hand,
+        node_name=f"yhand_pretighten_{args.hand}" if args.pretighten else None,
         motor_feedback_csv_path=str(args.motor_feedback_csv_path),
+        use_time_integral=True,
+        flexor_current_limit=current_limit,
+        **hand_zero_options(args.hand, current_limit),
     )
-    if tor_safety_violations:
+    if args.pretighten:
+        node.publish_timer.cancel()
+    if tor_safety_violations or args.pretighten:
         node.set_all_zero_output()
     else:
         node.set_idle_tension()
@@ -2887,8 +4130,13 @@ def main():
     try:
         if tor_safety_violations:
             _print_tor_safety_violations(args.hand, tor_safety_violations)
+            if args.pretighten:
+                raise RuntimeError("预张紧参数检查失败")
             _hold_zero_output_until_exit(node)
             return
+
+        if args.pretighten:
+            return _pretighten(node, args)
 
         ok, msg = node.check_topic_safety(timeout_sec=12.0)
         if not ok:
@@ -2907,32 +4155,51 @@ def main():
             )
             return
 
+        zero_tol = _default_zero_tolerance(node, node.zero_profile)
         print(
             f"进入电机位置测试模式 hand={args.hand}, cmd_topic={cmd_topic}, feedback_topic={feedback_topic}\n"
             f"电机参数配置: {defaults_path}\n"
-            "规则: 输入主动电机目标位置 pos，vel/kp/kd 使用配置值，前馈从 0 A 按 tor_active(ki) 积分\n"
-            f"运动期间: 直接拮抗电机以 {ANTAGONIST_RELEASE_CURRENT_A:+.2f} A 放线，其余非主动电机为 0 A\n"
-            f"到位后: 全部非主动电机以 {ARRIVED_TENSION_CURRENT_A:.2f} A 张紧\n"
+            f"指令频率 {1 / node.control_period_sec:g} Hz，回零时间积分 Ki={ZERO_KI:g} A/(°·s)\n"
+            f"单电机运动按反馈间隔积分，误差绝对值 ≥{SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG:g}° 时"
+            f"按 {SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG:g}° 和 {INTEGRAL_MIN_WEIGHT:.0%} 权重积分，"
+            f"逐渐接近目标时线性增加积分权重，≤{INTEGRAL_FULL_ERROR_DEG:g}° 时使用完整 Ki。\n"
+            f"右手四指屈肌单电机上限 {RIGHT_FLEXOR_SPEED_DEG_S:g}°/s、{RIGHT_FLEXOR_ACCEL_DEG_S2:g}°/s²，"
+            f"其他单电机上限 {SINGLE_MOTOR_SPEED_DEG_S:g}°/s，{SINGLE_MOTOR_ACCEL_DEG_S2:g}°/s²，"
+            f"MIT 速度前馈比例 {args.velocity_ff_scale:g}\n"
+            f"屈肌运动时伸肌 +{FLEXOR_PAYOUT_A:g} A，首次进入 ±3° 后停放线，稳定到位后 −0.05 A 张紧。\n"
+            "伸肌主动放线截止位置为深屈及单屈 +500°、浅屈 +200°，拇指不变。\n"
+            f"其他交互运动期间: 直接拮抗电机以 {INTERACTIVE_RELEASE_CURRENT_A[args.hand]:+.2f} A 放线，"
+            "拇指对掌时由短伸、长伸、外展和内收放线，其余非主动电机为 0 A\n"
+            f"单电机到位后: {args.hold_strategy}，非主动电机以 {TENSION_CURRENT_A:.2f} A 张紧，"
+            f"{TENSION_SEC:g} 秒后复检\n"
             f"快照文件: {snapshot_path} (已加载 {len(snapshot_history)} 条)\n"
             "快照: 仅在输入 h 时记录并落盘；输入 replay 可按索引回放\n"
             "状态CSV: 每次输入 r 记录一条当前28电机反馈状态\n"
-            f"单电机到位判定: |error|<={ARRIVAL_POS_TOL} 且连续 {ARRIVAL_CONFIRM_FRAMES} 次新反馈检查, "
-            f"单电机超时 {SINGLE_MOTOR_TIMEOUT_SEC}s, "
+            f"单电机到位判定: |error|<={INTERACTIVE_ARRIVAL_TOL_DEG:g}° 且连续 {ARRIVAL_CONFIRM_FRAMES} 次新反馈检查, "
+            f"单电机超时 {SINGLE_MOTOR_TIMEOUT_SEC}s（另加轨迹时长）, "
             f"快照回放超时 {REPLAY_SNAPSHOT_TIMEOUT_SEC}s"
-            f"\n全部回0: 28 路 |pos|<={ZERO_TOLERANCE_DEG:g}° 且 error=0，"
-            f"连续 {ZERO_CONFIRMATIONS} 帧，超时 {ZERO_TIMEOUT_SEC:g}s"
+            f"\n全部回0（{node.zero_profile}）28 路同时回零，最终 |pos|<={zero_tol:g}° 且 error=0，"
+            f"连续 {ZERO_STABLE_FRAMES} 帧，逐路极差 ≤{ZERO_STABLE_SPAN_DEG:g}°，超时 {ZERO_TIMEOUT_SEC:g}s"
         )
         _run_interactive_loop(
             node,
             defaults_hand,
             snapshot_history=snapshot_history,
             snapshot_path=snapshot_path,
+            velocity_ff_scale=args.velocity_ff_scale,
+            hold_strategy=args.hold_strategy,
         )
     except KeyboardInterrupt:
-        if not tor_safety_violations:
+        if not tor_safety_violations and not args.pretighten:
             print("收到 Ctrl+C，执行全部回0后退出。")
             _execute_all_zero(node, release=True)
     finally:
+        if args.pretighten and rclpy.ok() and not node.publish_timer.is_canceled():
+            # A process-group SIGINT can also be forwarded by the launch parent.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            node.set_all_zero_output()
+            time.sleep(ZERO_OUTPUT_RELEASE_SEC)
         node.close_motor_feedback_csv()
         node.destroy_node()
         if rclpy.ok():
