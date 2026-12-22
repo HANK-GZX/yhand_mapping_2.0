@@ -46,7 +46,7 @@ except Exception as exc:  # pragma: no cover - runtime dependency check
     raise RuntimeError("Unable to import devices_pkg.msg.YHandMsg. Did you source install/setup.bash?") from exc
 
 import non_thumb_curl_models as curl_mod
-import thumb_prev_m_target_q_mlp_mapping_main as thumb_mod
+import wrist_fusion_thumb_model as thumb_mod
 from hand_motor_map import WRIST_MOTOR_IDS_BY_HAND
 
 try:
@@ -196,37 +196,6 @@ def _non_thumb_enable_default(raw):
     return text if text else "true"
 
 
-def _build_thumb_spec(args, hand: str, script_dir: Path):
-    build_args = args
-    if hand == "left":
-        right_defaults = thumb_mod.FINGER_DEFAULTS_BY_HAND["right"][THUMB_FINGER]
-        thumb_enable_raw = str(getattr(args, "thumb_enable", "")).strip() or str(getattr(args, "enable_model", "")).strip()
-        thumb_ckpt_raw = str(getattr(args, "thumb_model_ckpt", "")).strip() or str(getattr(args, "model_ckpt", "")).strip()
-        thumb_motor_ids_raw = str(getattr(args, "thumb_model_motor_ids", "")).strip() or str(getattr(args, "model_motor_ids", "")).strip()
-        thumb_q_indices_raw = str(getattr(args, "thumb_q_indices", "")).strip() or str(getattr(args, "q_indices", "")).strip()
-        thumb_mirror_raw = (
-            str(getattr(args, "thumb_mirror_right_from_left", "")).strip()
-            or str(getattr(args, "mirror_right_from_left", "")).strip()
-        )
-
-        build_args = SimpleNamespace(**vars(args))
-        if not thumb_enable_raw:
-            build_args.thumb_enable = "true"
-        if not thumb_ckpt_raw:
-            build_args.thumb_model_ckpt = str(
-                thumb_mod._default_model_ckpt_from_parts(script_dir, right_defaults["model_ckpt_rel_parts"])
-            )
-        if not thumb_motor_ids_raw:
-            build_args.thumb_model_motor_ids = str(right_defaults["motor_ids_csv"])
-        if not thumb_q_indices_raw:
-            build_args.thumb_q_indices = str(right_defaults["q_indices_csv"])
-        if not thumb_mirror_raw:
-            build_args.thumb_mirror_right_from_left = "true"
-
-    specs = thumb_mod._build_finger_specs(args=build_args, hand=hand, script_dir=script_dir)
-    return specs[THUMB_FINGER]
-
-
 def _build_non_thumb_specs(args, script_dir: Path):
     build_args = SimpleNamespace(
         finger="ring",
@@ -318,7 +287,7 @@ class WristFiveFingerHybridFusionNode(Node):
         self.wrist_motor_set = set(self.wrist_motor_ids)
 
         script_dir = Path(__file__).resolve().parent
-        thumb_spec = _build_thumb_spec(args=args, hand=self.hand, script_dir=script_dir)
+        thumb_spec = thumb_mod.build_thumb_spec(args=args, hand=self.hand, script_dir=script_dir)
         non_thumb_specs = _build_non_thumb_specs(args=args, script_dir=script_dir)
         self.thumb_model = self._load_thumb_model(thumb_spec)
         self.non_thumb_models = self._load_non_thumb_models(non_thumb_specs)
@@ -485,12 +454,7 @@ class WristFiveFingerHybridFusionNode(Node):
     def _load_thumb_model(self, thumb_spec: dict) -> Optional[dict]:
         if not thumb_spec.get("enabled", False):
             return None
-        loader = SimpleNamespace(hand=self.hand, device=self.device)
-        bundle = thumb_mod.PrevMTargetQMLPMappingNode._load_finger_model(
-            loader,
-            name=THUMB_FINGER,
-            spec=thumb_spec,
-        )
+        bundle = thumb_mod.load_thumb_model(thumb_spec, self.hand, self.device)
         if any(int(mid) in self.wrist_motor_set for mid in bundle["motor_ids"]):
             raise RuntimeError(
                 f"Thumb model motor_ids overlap reserved wrist motors: {bundle['motor_ids']}"
@@ -868,8 +832,7 @@ class WristFiveFingerHybridFusionNode(Node):
             )
             target_q_raw = np.asarray([float(glove20[i]) for i in bundle["q_indices"]], dtype=np.float32)
             target_q = self._apply_q_offsets(target_q_raw, bundle["q_indices"])
-            x = thumb_mod.PrevMTargetQMLPMappingNode._build_model_input(
-                self,
+            x = thumb_mod.build_model_input(
                 bundle=bundle,
                 history_m=history_m,
                 target_q=target_q,

@@ -10,7 +10,7 @@
 这套链路是“手腕 + 五指”的单节点融合控制版本：
 
 - 手腕部分沿用 `wrist_angle_motor_control.py` 的角度解算与 28 电机 wrist delta 逻辑
-- 拇指使用 `thumb_prev_m_target_q_mlp_mapping_main.py` 的 `prev_m + target_q MLP`
+- 拇指使用 `wrist_fusion_thumb_model.py` 加载的 `prev_m + target_q MLP`
 - 食指、中指、无名指和小指使用 `non_thumb_curl_models.py` 加载的 `q0 + curl` MLP
 - 最终在 28 电机命令层做融合输出
 
