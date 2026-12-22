@@ -28,14 +28,12 @@ def _hand_runtime_info(hand: str):
     if hand == "left":
         return {
             "config_var": "config_dev1",
-            "driver_node_name": "y_hand_left_position_test_node",
             "feedback_topic": "/yhand_left_feedback",
             "command_topic": "/yhand_left_cmd",
         }
     if hand == "right":
         return {
             "config_var": "config_dev2",
-            "driver_node_name": "y_hand_right_position_test_node",
             "feedback_topic": "/yhand_right_feedback",
             "command_topic": "/yhand_right_cmd",
         }
@@ -45,14 +43,26 @@ def _hand_runtime_info(hand: str):
 def _launch_setup(context):
     hand = LaunchConfiguration("target_hand").perform(context).strip().lower()
     assist_enable = LaunchConfiguration("assist_enable").perform(context).strip().lower()
+    scale = float(LaunchConfiguration("velocity_ff_scale").perform(context))
+    if not 0.0 <= scale <= 1.0:
+        raise ValueError("velocity_ff_scale must be between 0 and 1")
+    return motor_position_actions(hand, "motor_position_test", [
+        "--assist-enable", assist_enable, "--velocity-ff-scale", str(scale),
+        "--hold-strategy", LaunchConfiguration("hold_strategy").perform(context),
+    ])
+
+
+def motor_position_actions(hand, program, script_args, *, use_terminal=True):
     info = _hand_runtime_info(hand)
+    process_name = f"{program}_{hand}"
+    driver_node_name = f"y_hand_{hand}_{program.removeprefix('motor_')}_node"
 
     package_dir = Path(__file__).resolve().parent.parent
-    test_script = package_dir / "scripts" / "motor_position_test.py"
+    test_script = package_dir / "scripts" / f"{program}.py"
     defaults_file = package_dir / "config" / "motor_parameter.json"
 
     for required_path, desc in (
-        (test_script, "motor_position_test.py"),
+        (test_script, test_script.name),
         (defaults_file, "motor_parameter.json"),
     ):
         if not required_path.exists():
@@ -68,7 +78,7 @@ def _launch_setup(context):
     driver_process = ExecuteProcess(
         cmd=[
             ExecutableInPackage(package="devices_pkg", executable="Y_Hand_Node"),
-            info["driver_node_name"],
+            driver_node_name,
             info["feedback_topic"],
             info["command_topic"],
             dev_config,
@@ -76,17 +86,10 @@ def _launch_setup(context):
             "-p",
             f"max_current_limit:={current_limits}",
         ],
-        name=info["driver_node_name"],
+        name=driver_node_name,
         output="screen",
         on_exit=Shutdown(reason="launch is shutting down"),
     )
-
-    gnome_terminal = shutil.which("gnome-terminal")
-    if gnome_terminal is None:
-        raise RuntimeError(
-            "gnome-terminal not found. Please install gnome-terminal, "
-            "or run motor_position_test.py in a separate interactive terminal."
-        )
 
     test_cmd = [
         "python3",
@@ -100,20 +103,19 @@ def _launch_setup(context):
         info["command_topic"],
         "--feedback-topic",
         info["feedback_topic"],
-        "--assist-enable",
-        assist_enable,
+        *script_args,
     ]
+    if use_terminal:
+        gnome_terminal = shutil.which("gnome-terminal")
+        if gnome_terminal is None:
+            raise RuntimeError(
+                f"gnome-terminal not found. Please install it or run {test_script.name} in an interactive terminal."
+            )
+        test_cmd = [gnome_terminal, "--wait", "--title", process_name, "--", *test_cmd]
 
     test_process = ExecuteProcess(
-        cmd=[
-            gnome_terminal,
-            "--wait",
-            "--title",
-            f"motor_position_test_{hand}",
-            "--",
-            *test_cmd,
-        ],
-        name=f"motor_position_test_{hand}",
+        cmd=test_cmd,
+        name=process_name,
         output="screen",
         on_exit=Shutdown(reason="launch is shutting down"),
     )
@@ -121,8 +123,7 @@ def _launch_setup(context):
     return [
         LogInfo(
             msg=(
-                f"[motor_position_test_launch] target_hand={hand}, "
-                f"driver_node={info['driver_node_name']}"
+                f"[{program}_launch] target_hand={hand}, driver_node={driver_node_name}"
             )
         ),
         driver_process,
@@ -137,6 +138,16 @@ def generate_launch_description():
                 "target_hand",
                 default_value="left",
                 description="Target hand for motor position test: left/right",
+            ),
+            DeclareLaunchArgument(
+                "hold_strategy",
+                default_value="T2", choices=["T0", "T1", "T2"],
+                description="Single motor tension: T0 current, T1 frozen integral, T2 bounded integral trim.",
+            ),
+            DeclareLaunchArgument(
+                "velocity_ff_scale",
+                default_value="1.0",
+                description="Interactive single-motor MIT velocity scale (0 to 1).",
             ),
             DeclareLaunchArgument(
                 "assist_enable",
