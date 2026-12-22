@@ -1,6 +1,5 @@
 """Exercise SDK demo delegation, all-motor feedback checks, and shutdown."""
 
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -49,26 +48,8 @@ def fake_demo():
     record('stopped')
 
 
-def launch_fixture(prefix, hand):
-    from launch import LaunchDescription, LaunchService
-    from launch.actions import SetLaunchConfiguration
-
-    spec = importlib.util.spec_from_file_location(
-        'pretighten_launch', PACKAGE / 'launch' / 'yhand_pretighten_launch.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.get_package_prefix = lambda _package: prefix
-    module.get_package_share_directory = lambda package: str(PACKAGE) if package == 'yhand_mapping' else prefix
-    service = LaunchService(noninteractive=False)
-    service.include_launch_description(LaunchDescription([
-        SetLaunchConfiguration('target_hand', hand),
-        *module.generate_launch_description().entities,
-    ]))
-    return service.run()
-
-
 class PretightenShutdownTest(unittest.TestCase):
-    def check_demo(self, trigger, hand='left', ignore_demo=False, standalone=False, feedback_mode='normal'):
+    def check_demo(self, trigger, hand='left', ignore_demo=False, feedback_mode='normal'):
         expect_timeout = feedback_mode != 'normal'
         with tempfile.TemporaryDirectory(prefix='pretighten-test-') as directory:
             root = Path(directory)
@@ -89,13 +70,10 @@ class PretightenShutdownTest(unittest.TestCase):
                        PRETIGHTEN_TEST_IGNORE=str(int(ignore_demo)),
                        PRETIGHTEN_TEST_FEEDBACK=feedback_mode,
                        ROS_LOG_DIR=str(root / 'ros-log'), PYTHONDONTWRITEBYTECODE='1')
-            if standalone:
-                command = [sys.executable, str(PACKAGE / 'scripts/yhand_pretighten.py'),
-                           '--demo-executable', str(demo), '--sdk-config', str(config),
-                           '--hand', hand, '--dev-config', 'fake device config',
-                           '--zero-timeout', '0.5' if expect_timeout else '10']
-            else:
-                command = [sys.executable, str(Path(__file__).resolve()), '--launch-fixture', directory, hand]
+            command = [sys.executable, str(PACKAGE / 'scripts/yhand_pretighten.py'),
+                       '--demo-executable', str(demo), '--sdk-config', str(config),
+                       '--hand', hand, '--dev-config', 'fake device config',
+                       '--zero-timeout', '0.5' if expect_timeout else '10']
 
             def read_events():
                 if not events_path.exists():
@@ -123,15 +101,6 @@ class PretightenShutdownTest(unittest.TestCase):
                     self.assertNotEqual(ready['pgid'], process.pid)
                     self.assertEqual(ready['sdk_config'], str(config))
                     self.assertEqual(ready['limits'], ['0.5'] * 28)
-                    if not standalone:
-                        config_path = PACKAGE / f'config/devices/{hand}_hand_device_config.json'
-                        device = json.loads(config_path.read_text())
-                        self.assertIn(f"PC_IP: {device['pc_ip']}", ready['dev_config'])
-                        self.assertIn(f"SN: {device['sn']}", ready['dev_config'])
-                        for board in device['boards']:
-                            self.assertIn(f"IP: {board['ip']}", ready['dev_config'])
-                            if 'port' in board:
-                                self.assertIn(f"Port: {board['port']}", ready['dev_config'])
                     if not expect_timeout:
                         if trigger == 'group':
                             os.killpg(process.pid, signal.SIGINT)
@@ -179,28 +148,50 @@ class PretightenShutdownTest(unittest.TestCase):
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
 
-    def test_left_launch_starts_demo_and_reports_28_motors(self):
-        self.check_demo('group')
+    def test_launch_builds_separate_c_controllers_without_starting_drivers(self):
+        from launch import LaunchContext
+        from launch.actions import ExecuteProcess, TimerAction
+        from launch.utilities import perform_substitutions
+        from runpy import run_path
 
-    def test_right_launch_passes_device_config_and_honors_parent_sigint(self):
-        self.check_demo(signal.SIGINT, hand='right')
+        setup = run_path(str(PACKAGE / 'launch/yhand_pretighten_launch.py'))['_launch_setup']
+        context = LaunchContext()
+        context.launch_configurations.update(target_hand='both', zero_tolerance='3.0', zero_timeout='10.0')
+        actions = setup(context)
+        drivers = [a for a in actions if isinstance(a, ExecuteProcess)]
+        controllers = [a.actions[0] for a in actions if isinstance(a, TimerAction)]
+        self.assertEqual((len(drivers), len(controllers)), (2, 2))
+        for hand, driver, controller in zip(('left', 'right'), drivers, controllers):
+            args = [perform_substitutions(context, part) for part in controller.cmd]
+            self.assertIn('--pretighten', args)
+            self.assertEqual(args[args.index('--hand') + 1], hand)
+            self.assertIn(f'/yhand_{hand}_cmd', args)
+            self.assertIn(f'/yhand_{hand}_feedback', args)
+            self.assertEqual(args[args.index('--zero-tolerance') + 1], '3.0')
+            self.assertEqual(args[args.index('--zero-timeout') + 1], '10.0')
+            device = json.loads((PACKAGE / f'config/devices/{hand}_hand_device_config.json').read_text())
+            self.assertIn(f"SN: {device['sn']}", perform_substitutions(context, driver.cmd[4]))
+        context.launch_configurations['zero_timeout'] = 'nan'
+        with self.assertRaises(ValueError):
+            setup(context)
+
+    def test_standalone_process_group_interrupt(self):
+        self.check_demo('group')
 
     def test_stuck_demo_is_terminated(self):
         self.check_demo('group', ignore_demo=True)
 
     def test_standalone_releases_demo_on_sigterm(self):
-        self.check_demo(signal.SIGTERM, hand='right', standalone=True)
+        self.check_demo(signal.SIGTERM, hand='right')
 
     def test_unwrapped_position_and_motor_fault_prevent_confirmation(self):
-        self.check_demo(None, standalone=True, feedback_mode='faulty')
+        self.check_demo(None, feedback_mode='faulty')
 
     def test_missing_feedback_reports_no_confirmation(self):
-        self.check_demo(None, standalone=True, feedback_mode='missing')
+        self.check_demo(None, feedback_mode='missing')
 
 
 if __name__ == 'fake_demo_fixture':
     fake_demo()
 elif __name__ == '__main__':
-    if len(sys.argv) > 1 and sys.argv[1] == '--launch-fixture':
-        raise SystemExit(launch_fixture(sys.argv[2], sys.argv[3]))
     unittest.main()
