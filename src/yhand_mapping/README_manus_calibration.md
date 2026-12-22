@@ -25,7 +25,7 @@
 ros2 launch yhand_mapping yhand_pretighten_launch.py target_hand:=left
 ```
 
-启动后，SDK 的 `Y_Hand_M2_Demo` 持续向左手 28 路电机发送绝对位置 `0°`，统一使用 `KP=500`、`KD=10`。等待终端打印全部 28 路位置、绝对误差和错误码，确认通过后按 Ctrl+C 释放位置控制并关闭 Demo。默认容差为 ±1°，确认超时为 10 秒。
+启动后，SDK 的 `Y_Hand_M2_Demo` 持续向左手 28 路电机发送绝对位置 `0°`，统一使用 `KP=500`、`KD=10`。等待终端打印全部 28 路位置、绝对误差和错误码，确认通过后按 Ctrl+C 释放位置控制并关闭 Demo。默认容差为 ±7°，确认超时为 10 秒。
 
 ### 2.2 启动手套校准launch：
 

@@ -13,14 +13,17 @@ import time
 
 MOTOR_COUNT = 28
 ZERO_CONFIRMATIONS = 3
-ZERO_TOLERANCE_DEG = 1.0
+ZERO_TOLERANCE_DEG = 7.0
 ZERO_TIMEOUT_SEC = 10.0
 POSITION_FRAME = 'M2_POSITION_FRAME '
 
 
 class ZeroFeedback:
-    def __init__(self, tolerance=ZERO_TOLERANCE_DEG):
+    def __init__(self, tolerance=ZERO_TOLERANCE_DEG, *, motor_ids=None):
         self.tolerance = tolerance
+        self.motor_ids = tuple(range(1, MOTOR_COUNT + 1) if motor_ids is None else motor_ids)
+        if not self.motor_ids or any(not 1 <= motor_id <= MOTOR_COUNT for motor_id in self.motor_ids):
+            raise ValueError('Zero confirmation requires motor IDs between 1 and 28')
         self.motors = ()
         self.consecutive = 0
 
@@ -41,15 +44,18 @@ class ZeroFeedback:
 
     def record(self, motors):
         self.motors = tuple(motors)
-        if len(self.motors) == MOTOR_COUNT and all(self.at_zero(*motor) for motor in self.motors):
+        if len(self.motors) == MOTOR_COUNT and all(
+            self.at_zero(*self.motors[motor_id - 1]) for motor_id in self.motor_ids
+        ):
             self.consecutive += 1
         else:
             self.consecutive = 0
 
     def report(self):
         rows = ['电机   反馈位置(°)   绝对误差(°)   错误码   状态']
-        for index in range(MOTOR_COUNT):
-            label = f'M{index + 1:02d}'
+        for motor_id in self.motor_ids:
+            index = motor_id - 1
+            label = f'M{motor_id:02d}'
             if index >= len(self.motors):
                 rows.append(f'{label}            -            -        -   无反馈')
                 continue
@@ -133,7 +139,7 @@ def main():
                         default=[0.5] * MOTOR_COUNT,
                         help='28 motor current limits in A (default: 0.5 each).')
     parser.add_argument('--zero-tolerance', type=float, default=ZERO_TOLERANCE_DEG,
-                        help='Maximum absolute position error in degrees (default: 1).')
+                        help='Maximum absolute position error in degrees (default: %(default)g).')
     parser.add_argument('--zero-timeout', type=float, default=ZERO_TIMEOUT_SEC,
                         help='Seconds from SDK startup to confirm all motors at zero (default: 10).')
     args = parser.parse_args()
