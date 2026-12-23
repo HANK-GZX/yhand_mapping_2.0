@@ -92,6 +92,19 @@ foreach(SCRIPT_ENTRY IN LISTS MAPPING_SCRIPT_ENTRIES)
   endif()
 endforeach()
 
+# Install IMU sources only, excluding Python caches and kernel build products.
+# The resource loop below preserves subdirectories and installs .sh as programs.
+list(APPEND MAPPING_RESOURCES
+  IMU/__init__.py
+  IMU/native.py
+  IMU/initialize.py
+  IMU/init_imu.sh
+  IMU/README.md
+  IMU/driver/ch9344.c
+  IMU/driver/ch9344.h
+  IMU/driver/COPYING
+)
+
 # Keep the active workspace models needed by data collection in copied installs.
 # Raw recordings, plots, checkpoints and historical models remain local output.
 file(GLOB MAPPING_BOUNDARY_MODELS CONFIGURE_DEPENDS
