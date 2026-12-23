@@ -28,6 +28,7 @@ STEP_DEG = 5.0
 SIDE_STEP_DEG = 3.0
 FLEXION_CONDITION_STEP_DEG = 20.0
 FLEXION_ORDER_STEP_DEG = 10.0
+EXTENSOR_TO_ZERO_STEP_DEG = 20.0
 COLLECTION_PAYOUT_A = 0.04
 SHALLOW_PAYOUT_LIMIT_DEG = 180.0
 FLEXION_ORDERS = {
@@ -197,12 +198,13 @@ def _flexion_conditions(boundary, start_group=1):
 
 
 def _extensor_return_targets(start, baseline):
-    """Descend on the absolute grid, stopping exactly at this group's measured baseline."""
-    if start <= baseline:
-        return
-    step = FLEXION_ORDER_STEP_DEG
-    first = (math.ceil(start / step) - 1) * step
-    yield from _sweep_targets(baseline, step_deg=step, start_deg=max(first, baseline))
+    """Descend to the group baseline, then to zero, without revisiting a grid point."""
+    for end, step in ((max(0.0, baseline), FLEXION_ORDER_STEP_DEG), (0.0, EXTENSOR_TO_ZERO_STEP_DEG)):
+        if start <= end:
+            continue
+        first = (math.ceil(start / step) - 1) * step
+        yield from _sweep_targets(end, step_deg=step, start_deg=max(first, end))
+        start = end
 
 
 def _collection_feedback(node, stage):
@@ -1016,12 +1018,16 @@ def _collect_flexion_orders(node, hand, finger, endpoints, output_dir, *, select
                     if skip_return:
                         continue
                     extensor_start = positions[extensor - 1]
-                    if extensor_start <= extensor_baseline:
-                        print(f"M{extensor:02d} 反馈 {extensor_start:.2f}° 已到或低于本组基准 "
-                              f"{extensor_baseline:.2f}°，跳过主动回程。", flush=True)
+                    if extensor_start <= 0.0:
+                        print(f"M{extensor:02d} 反馈 {extensor_start:.2f}° 已到或低于 0°，跳过主动回程。", flush=True)
                         continue
-                    print(f"M{extensor:02d} 主动回程，起点反馈 {extensor_start:.2f}° → "
-                          f"本组基准 {extensor_baseline:.2f}°", flush=True)
+                    if 0.0 < extensor_baseline < extensor_start:
+                        plan = (f"按 {FLEXION_ORDER_STEP_DEG:g}° 网格至本组基准 {extensor_baseline:.2f}°，"
+                                f"再按 {EXTENSOR_TO_ZERO_STEP_DEG:g}° 网格至 0°")
+                    else:
+                        step_deg = EXTENSOR_TO_ZERO_STEP_DEG if extensor_start <= extensor_baseline else FLEXION_ORDER_STEP_DEG
+                        plan = f"按 {step_deg:g}° 网格至 0°"
+                    print(f"M{extensor:02d} 主动回程，起点反馈 {extensor_start:.2f}°，{plan}", flush=True)
                     samples = _sample_extensor_return(
                         node, extensor, side_ids, side_reference, extensor_start, extensor_baseline
                     )
