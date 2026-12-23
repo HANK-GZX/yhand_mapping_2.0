@@ -16,7 +16,7 @@ def controller(monkeypatch, request):
     monkeypatch.setattr(calibration.Node, "create_publisher",
                         lambda self, *args: SimpleNamespace(publish=sent.append))
     monkeypatch.setattr(calibration.Node, "create_subscription", lambda self, *args: None)
-    monkeypatch.setattr(calibration.Node, "create_timer", lambda self, *args: None)
+    monkeypatch.setattr(calibration.Node, "create_timer", lambda self, *args: SimpleNamespace())
     monkeypatch.setattr(calibration.Node, "get_logger",
                         lambda self: SimpleNamespace(info=lambda message: None))
     node = calibration.ManusCalibrationNode(request.param, "/fake_cmd", "/fake_feedback", 12.0)
