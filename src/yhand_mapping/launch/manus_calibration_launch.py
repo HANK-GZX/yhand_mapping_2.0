@@ -1,10 +1,12 @@
 import json
+import math
 import shutil
 from pathlib import Path
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, LogInfo, OpaqueFunction, Shutdown, TimerAction
 from launch.substitutions import LaunchConfiguration
+from launch_ros.substitutions import ExecutableInPackage
 
 # Optional fixed action: "", "0", "1", "2", "3".
 # Empty string means interactive selection in terminal.
@@ -56,16 +58,23 @@ def _launch_setup(context):
 
     dev_config = _load_yhand_dev_config(info["config_var"])
 
+    defaults_file = scripts_dir.parent / "config" / "motor_parameter.json"
+    parameters = json.loads(defaults_file.read_text(encoding="utf-8"))
+    limit = parameters.get("max_current_limit_a") if isinstance(parameters, dict) else None
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+        raise ValueError(f"{defaults_file}: max_current_limit_a must be a finite positive number")
+    current_limits = json.dumps([float(limit)] * 28)
+
     driver_process = ExecuteProcess(
         cmd=[
-            "ros2",
-            "run",
-            "devices_pkg",
-            "Y_Hand_Node",
+            ExecutableInPackage(package="devices_pkg", executable="Y_Hand_Node"),
             info["driver_node_name"],
             info["feedback_topic"],
             info["command_topic"],
             dev_config,
+            "--ros-args",
+            "-p",
+            f"max_current_limit:={current_limits}",
         ],
         name=info["driver_node_name"],
         output="screen",

@@ -1,4 +1,4 @@
-"""Exercise real Action 3 commands with ROS transport replaced by a recorder."""
+"""Run the thumb loop against simulated 100 Hz feedback on both hands."""
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,89 +9,153 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import manus_calibration as calibration
 
 
-@pytest.fixture
-def controller(monkeypatch):
+@pytest.fixture(params=["left", "right"])
+def controller(monkeypatch, request):
     sent = []
-    monkeypatch.setattr(calibration.Node, "__init__", lambda self, *args: None)
-    monkeypatch.setattr(calibration.Node, "create_publisher",
-                        lambda self, *args: SimpleNamespace(publish=sent.append))
-    monkeypatch.setattr(calibration.Node, "create_subscription", lambda self, *args: None)
-    monkeypatch.setattr(calibration.Node, "create_timer", lambda self, *args: None)
-    monkeypatch.setattr(calibration.Node, "get_logger",
-                        lambda self: SimpleNamespace(info=lambda message: None))
+    for name in ("__init__", "create_subscription"):
+        monkeypatch.setattr(calibration.Node, name, lambda *args: None)
+    monkeypatch.setattr(calibration.Node, "create_publisher", lambda *args: SimpleNamespace(publish=sent.append))
+    monkeypatch.setattr(calibration.Node, "create_timer", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(calibration.Node, "get_logger", lambda *args: SimpleNamespace(info=lambda msg: None))
+    sim = SimpleNamespace(now=1., sent=sent)
+    clock = SimpleNamespace(monotonic=lambda: sim.now)
+    monkeypatch.setattr(calibration, "time", clock)
+    monkeypatch.setattr(calibration.mpt, "time", clock)
+    node = calibration.ManusCalibrationNode(request.param, "/cmd", "/fb", 1.)
+    targets = {14: -250., 4: -400.} if request.param == "left" else {28: -250., 18: -400.}
+    assert node.action3_targets == targets
+    thumb = {14, 4, 6, 7, 8, 27} if request.param == "left" else {28, 18, 20, 21, 22, 13}
+    assert set(node.thumb_ids) == thumb
+    msg = calibration.YHandMsg()
+    msg.motors = [calibration.Motor(pos=float(mid)) for mid in range(1, 29)]
+    node._feedback_cb(msg)
+    node.start_action("3")
+    node._publish_cb()
 
-    def make(hand="left"):
-        node = calibration.ManusCalibrationNode(hand, "/fake_cmd", "/fake_feedback", 12.0)
-        node.current_positions = [float(mid * 10) for mid in range(1, 29)]
-        node.current_velocities = [0.0] * 28
-        node.start_action("3")
-        node._run_action_three(now=0.0, elapsed=0.0)
-        return node, sent
+    def tick(fault=None):
+        sim.now += .01
+        assert sim.now < 20.
+        for mid, motor in enumerate(msg.motors, 1):
+            if mid not in thumb:
+                motor.pos = 900.  # Must not affect the thumb trajectory or integral.
+            elif mid == node.thumb_long_flex_motor and node.phase == "thumb_opposition":
+                motor.pos = -37.  # Passive movement while opposition pulls.
+            elif mid not in targets and node.phase != "thumb_return":
+                motor.pos = 42.
+            elif fault == "stall":
+                motor.tor = -.5
+            elif fault != "tracking_error":
+                motor.pos = sent[-1].motors[mid - 1].pos
+        if fault != "stale":
+            node._feedback_cb(msg)
+        node._publish_cb()
 
-    return make
-
-
-def test_opposition_currents_and_all_four_finger_position_holds(controller):
-    node, sent = controller()
-    initial = list(node.current_positions)
-    assert node.action3_hold_positions == initial
-    node.current_positions = [value + 7.0 for value in initial]
-    node._run_action_three(now=2.399, elapsed=2.399)
-    currents = {14: -0.25, 27: -0.2, 4: -0.25, 6: 0.1, 7: 0.1, 8: 0.1}
-    locked = {1, 2, 3, 9, 10, 11, 13, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 28}
-    assert node.action3_lock_motors == locked
-    assert len(sent[-1].motors) == 28
-    for mid, motor in enumerate(sent[-1].motors, 1):
-        idx = mid - 1
-        if mid in locked:
-            assert motor.pos == initial[idx]
-            assert motor.kp == node.position_ctrl_kp[idx]
-            assert motor.kd == node.position_ctrl_kd[idx]
-            assert motor.tor == node.position_ctrl_tor[idx]
-        else:
-            assert motor.tor == pytest.approx(currents.get(mid, -0.01))
-            assert motor.kp == motor.kd == 0.0
-
-
-def assert_initial_position_command(node, message):
-    assert len(message.motors) == 28
-    for idx, motor in enumerate(message.motors):
-        assert motor.pos == node.action3_hold_positions[idx]
-        assert motor.kp == node.position_ctrl_kp[idx]
-        assert motor.kd == node.position_ctrl_kd[idx]
-        assert motor.tor == node.position_ctrl_tor[idx]
+    sim.tick = tick
+    return node, sim
 
 
-def test_returns_for_one_second_then_repeats_without_overwriting_initial_pose(controller):
-    node, sent = controller()
-    initial = list(node.action3_hold_positions)
-    node.current_positions = [value + 7.0 for value in initial]
-    for elapsed in (2.4, 3.399):
-        node._run_action_three(now=elapsed, elapsed=elapsed)
-        assert_initial_position_command(node, sent[-1])
-    node._run_action_three(now=3.4, elapsed=3.4)
-    assert sent[-1].motors[13].tor == pytest.approx(-0.25)
-    assert sent[-1].motors[13].kp == 0.0
-    assert node.action3_hold_positions == initial
+def test_feedback_driven_cycle(controller):
+    node, sim = controller
+    assert node.publish_timer.timer_period_ns == 10000000
+    opp = node.thumb_opposition_motor - 1
+    flex = node.thumb_long_flex_motor - 1
+    assert node.phase == "thumb_opposition"
+    while node.phase == "thumb_opposition" and node.current_action:
+        motor = sim.sent[-1].motors[flex]
+        assert motor.tor == motor.kp == motor.kd == 0.
+        for mid in set(node.thumb_ids) - node.action3_targets.keys():
+            aux = sim.sent[-1].motors[mid - 1]
+            assert aux.kp == aux.kd == 0.
+            assert aux.tor == pytest.approx(.05 if node.hand == "right" else .02)
+        sim.tick()
+    assert node.phase == "thumb_flexion"
+    assert sim.sent[-1].motors[flex].pos == -37.
+    assert sim.sent[-1].motors[flex].kp > 0
+    ext = {20, 21} if node.hand == "right" else {6, 7}
+    for mid in set(node.thumb_ids) - node.action3_targets.keys():
+        assert sim.sent[-1].motors[mid - 1].tor == pytest.approx(.05 if mid in ext else 0.)
+    assert sim.sent[-2].motors[opp].pos == -250.
+    assert sim.sent[-3].motors[opp].pos != -250.
+    while node.phase == "thumb_flexion" and node.current_action:
+        motor = sim.sent[-1].motors[opp]
+        assert motor.pos == -250. and motor.vel == 0. and motor.kp > 0
+        sim.tick()
+    assert node.phase == "thumb_return"
+    assert all(sim.sent[-2].motors[mid - 1].tor == 0. for mid in ext)
+    zero = node.absolute_zero_feedback()
+    assert set(zero.motor_ids) == set(node.thumb_ids)
+    assert zero.distance == 400.
+    assert zero.ramp.accel == calibration.mpt.C_ZERO_RAMP_LIMITS[1]
+    for mid, goal in node.action3_targets.items():
+        assert sim.sent[-1].motors[mid - 1].pos == goal
+    while node.phase == "thumb_return" and node.current_action:
+        for mid in node.thumb_ids:
+            assert sim.sent[-1].motors[mid - 1].kp == calibration.mpt.ZERO_KP
+        sim.tick()
+    assert node.phase == "thumb_opposition" and node.current_action == "3"
+    for mid in node.thumb_ids:
+        assert sim.sent[-2].motors[mid - 1].pos == 0.
+    sim.tick()
+    assert len(node.action3_lock_motors) == 18
+    for msg in sim.sent:
+        assert len(msg.motors) == 28
+        for mid, motor in enumerate(msg.motors, 1):
+            if mid in node.thumb_ids:
+                continue
+            elif mid in node.action3_lock_motors:
+                assert motor.pos == float(mid)
+                assert motor.kp == node.position_ctrl_kp[mid - 1]
+                assert motor.tor == pytest.approx(node.position_ctrl_tor[mid - 1])
+            else:
+                assert motor.kp == motor.kd == 0.
+                assert motor.tor == pytest.approx(-.01)
 
 
-@pytest.mark.parametrize("elapsed", [1.0, 2.7])
-def test_stop_during_either_phase_returns_and_holds_initial_pose(controller, elapsed):
-    node, sent = controller()
-    node.current_positions = [value + 7.0 for value in node.current_positions]
+@pytest.mark.parametrize("phase", ["thumb_opposition", "thumb_flexion", "thumb_return"])
+def test_stop_returns_only_thumb_to_zero(controller, phase):
+    node, sim = controller
+    while node.phase != phase:
+        sim.tick()
+    for _ in range(60):
+        sim.tick()
     assert node.request_stop_for_loop_actions()
-    node._run_action_three(now=elapsed, elapsed=elapsed)
-    assert_initial_position_command(node, sent[-1])
-    assert node.current_action is None
-    assert node.action_done_event.is_set()
-    assert node.idle_mode == "hold_action3"
-    node._publish_idle()
-    assert_initial_position_command(node, sent[-1])
+    while node.current_action:
+        sim.tick()
+    sim.tick()
+    assert "已停止" in node.action_done_message
+    for mid in node.thumb_ids:
+        assert sim.sent[-1].motors[mid - 1].pos == 0.
+        assert sim.sent[-1].motors[mid - 1].kp > 0
+    for mid in node.action3_lock_motors:
+        assert sim.sent[-1].motors[mid - 1].pos == float(mid)
 
 
-def test_right_hand_opposition_currents_are_unchanged(controller):
-    node, sent = controller("right")
-    assert node.action3_thumb_currents == {28: -0.45, 13: -0.5, 18: -0.45}
-    for mid in (20, 21, 22):
-        assert sent[-1].motors[mid - 1].tor == pytest.approx(-0.01)
-        assert sent[-1].motors[mid - 1].kp == sent[-1].motors[mid - 1].kd == 0.0
+@pytest.mark.parametrize("fault", ["stale", "stall"])
+def test_release_on_fault(controller, fault):
+    node, sim = controller
+    while node.current_action:
+        sim.tick(fault)
+    assert all(msg.motors[node.thumb_long_flex_motor - 1].kp == 0 for msg in sim.sent)
+    assert "已释放全部输出" in node.action_done_message
+    assert not any(map(any, node.command_matrix))
+
+
+def test_tracking_error_does_not_delay_cycle(controller):
+    node, sim = controller
+    for phase in ("thumb_opposition", "thumb_flexion", "thumb_return"):
+        assert node.phase == phase
+        while node.current_action and node.phase == phase:
+            sim.tick("tracking_error")
+    assert node.current_action == "3" and node.phase == "thumb_opposition"
+    assert sim.now < 7.
+    assert all(sim.sent[-2].motors[mid - 1].pos == 0. for mid in node.thumb_ids)
+
+
+def test_return_stall_still_releases_output(controller):
+    node, sim = controller
+    while node.phase != "thumb_return":
+        sim.tick()
+    while node.current_action:
+        sim.tick("stall")
+    assert "停滞" in node.action_done_message
+    assert not any(map(any, node.command_matrix))

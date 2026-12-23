@@ -1220,8 +1220,10 @@ class ProfiledZero(ZeroFeedback):
     """PD, R1 and R2 share arrival criteria. Only R1 and R2 integrate."""
 
     def __init__(self, mode, feedback, tolerance_deg=ZERO_TOLERANCE_DEG, *, ramp_limits=None, hand="right",
-                 confirm_motor_ids=None):
+                 confirm_motor_ids=None, control_only_confirmed=False):
         super().__init__(tolerance_deg, motor_ids=confirm_motor_ids)
+        # Collection normally confirms a subset while moving the whole hand.
+        self.control_ids = frozenset(self.motor_ids) if control_only_confirmed else None
         if mode not in ("PD", "R1", "R2") or len(feedback) != MOTOR_COUNT or any(
                 f.error != 0 or f.pos is None or not math.isfinite(f.pos) for f in feedback):
             raise RuntimeError("回零方案或起始反馈无效")
@@ -1234,7 +1236,8 @@ class ProfiledZero(ZeroFeedback):
         self.extensor_windows = {}
         if mode == "R2":
             ramp_limits = (SINGLE_MOTOR_SPEED_DEG_S, SINGLE_MOTOR_ACCEL_DEG_S2)
-        self.starts = tuple(f.pos if ramp_limits else 0. for f in feedback)
+        self.starts = tuple(f.pos if ramp_limits and (self.control_ids is None or mid in self.control_ids)
+                            else 0. for mid, f in enumerate(feedback, 1))
         self.distance = max(map(abs, self.starts))
         self.ramp = (PositionRamp(self.distance, 0., speed_deg_s=ramp_limits[0],
                                   accel_deg_s2=ramp_limits[1]) if self.distance else None)
@@ -1259,6 +1262,8 @@ class ProfiledZero(ZeroFeedback):
             return
         remaining = self.ramp.advance(now, sample_ts)
         for mid, (cmd, start) in enumerate(zip(matrix, self.starts, strict=True), 1):
+            if self.control_ids is not None and mid not in self.control_ids:
+                continue
             if mid in self.pd_holding or mid in self.resumed_at_zero:
                 continue
             cmd[0] = start * (remaining / self.distance)
@@ -1297,11 +1302,14 @@ class ProfiledZero(ZeroFeedback):
                     self.consecutive = ZERO_STABLE_FRAMES - 1
         if self.mode == "PD":
             # Pure PD applies during the approach and throughout the zero hold.
-            for cmd in matrix:
-                cmd[2] = 0.
+            for mid, cmd in enumerate(matrix, 1):
+                if self.control_ids is None or mid in self.control_ids:
+                    cmd[2] = 0.
             return
         limit = SINGLE_MOTOR_INTEGRAL_ERROR_LIMIT_DEG
         for mid, (cmd, (pos, fault)) in enumerate(zip(matrix, self.motors, strict=True), 1):
+            if self.control_ids is not None and mid not in self.control_ids:
+                continue
             if mid in self.pd_on_arrival and mid not in self.pd_holding:
                 if self.at_zero(pos, fault) or (
                         self.release_on_arrival and len(prior_samples) == MOTOR_COUNT
@@ -1683,6 +1691,7 @@ class MotorPositionTestNode(Node):
         self._position_integral_limits: dict[int, float] = {}
         self._integral_feedback_ts: float | None = None
         self._position_ramp = None
+        self._parallel_ramps = {}
         self._pair_motion = None
         self._feedback_observer = feedback_observer
         self._publish_observer = publish_observer
@@ -1919,13 +1928,13 @@ class MotorPositionTestNode(Node):
             gain = self.defaults_hand["ki"][idx]
             if dt is not None:
                 active = self._position_ramp
-                ramp = active[1] if active is not None and active[0] == idx else None
+                ramp = active[1] if active is not None and active[0] == idx else getattr(self, "_parallel_ramps", {}).get(idx)
                 pair = getattr(self, "_pair_motion", None)
                 if pair is not None and motor_id in PAIR_IDS:
                     ramp = pair.ramp
                 if ramp is not None:
                     sample.ramp_phase = ramp.phase()
-                    if active is not None:
+                    if pair is None:
                         sample.planned_vel_deg_s = ramp.planned_vel_deg_s
                 if not 0.0 < dt <= INTEGRAL_MAX_INTERVAL_SEC:
                     sample.updated_integral_a = row[2]  # The held value is still the arrival compensation.
@@ -1998,16 +2007,17 @@ class MotorPositionTestNode(Node):
                 self._zero_feedback.advance(self.command_matrix, time.monotonic(), self.last_feedback_ts)
             elif self._pair_motion is not None:
                 self._pair_motion.advance(self.command_matrix, time.monotonic(), self.last_feedback_ts)
-            elif self._position_ramp is not None:
-                idx, ramp = self._position_ramp
-                row = self.command_matrix[idx]
+            else:
+                ramps = (self._position_ramp,) if self._position_ramp is not None else self._parallel_ramps.items()
                 now = time.monotonic()
-                sample_ts = self.last_feedback_ts
-                fb = self.latest_feedback[idx]
-                if fb.pos is None or fb.error != 0 or now - sample_ts > FEEDBACK_STALE_SEC:
-                    sample_ts = ramp.last_sample
-                row[0] = ramp.advance(now, sample_ts, max_step_sec=self.control_period_sec)
-                row[1] = ramp.velocity_ff_scale * ramp.planned_vel_deg_s
+                for idx, ramp in ramps:
+                    row = self.command_matrix[idx]
+                    sample_ts = self.last_feedback_ts
+                    fb = self.latest_feedback[idx]
+                    if fb.pos is None or fb.error != 0 or now - sample_ts > FEEDBACK_STALE_SEC:
+                        sample_ts = ramp.last_sample
+                    row[0] = ramp.advance(now, sample_ts, max_step_sec=self.control_period_sec)
+                    row[1] = ramp.velocity_ff_scale * ramp.planned_vel_deg_s
             matrix = [row[:] for row in self.command_matrix]
             self._command_sent = True
 
@@ -2132,6 +2142,7 @@ class MotorPositionTestNode(Node):
         self._command_sent = False
         self._position_integral_limits = {}
         self._position_ramp = None
+        self._parallel_ramps = {}
         self._pair_motion = None
         self._integral_feedback_ts = None
 
