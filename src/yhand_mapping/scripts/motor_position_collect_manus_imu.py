@@ -139,6 +139,7 @@ def _check_recording(directory, stream, hand, finger, *, order=None, start_group
             if others[name].fieldnames != config.get(name + "_columns"):
                 raise ValueError(f"{path} 表头与会话不一致")
         count = 0
+        home_rows = 0
         checked = set()
         for count, row in enumerate(motor, 1):
             if (None in row or None in row.values() or row["session_id"] != directory.name
@@ -151,8 +152,15 @@ def _check_recording(directory, stream, hand, finger, *, order=None, start_group
                     raise ValueError("顺序屈曲记录格式不正确")
                 if sequence == order and int(row["condition_index"]) >= start_group:
                     raise ValueError(f"已有 {order} 第 {row['condition_index']} 组数据，拒绝重复续写")
-            elif int(row["point_id"]) != count or int(row["global_point_id"]) != count:
-                raise ValueError("拇指点号与已保存记录不一致")
+            else:
+                if row["combo_id"] == "home_reference":
+                    if (count != 1 or row["reached"] != "1" or row["timeout"] != "0"
+                            or row["result_sample_count"] != "1"
+                            or row["result_window_label"] not in ("home_reference", "home_reference_incomplete")):
+                        raise ValueError("拇指零位基准重复或格式错误")
+                    home_rows = 1
+                if int(row["point_id"]) != count - home_rows or int(row["global_point_id"]) != count - home_rows:
+                    raise ValueError("拇指点号与已保存记录不一致")
             if row["reference_id"] not in checked:
                 _validate_reference(directory, row["reference_id"], hand, finger)
                 checked.add(row["reference_id"])
@@ -184,6 +192,8 @@ def _check_recording(directory, stream, hand, finger, *, order=None, start_group
             if raw.read(1) != b"\n":
                 raise ValueError(f"{name}.csv 末行未完整结束")
     stream.seek(0, 2)
+    if thumb:
+        return count, count - home_rows  # CSV record IDs include the baseline, motion quotas do not.
     return count
 
 
@@ -244,20 +254,6 @@ def _orientation_window(channel, rows, end):
     return dict(raw=raw, mean_xyzw=vectors[:, -1].tolist()), data
 
 
-def _matched_pose(rows, orientations, end):
-    # Match actual frames by host receive time, never interpolate or use the mean as zero.
-    indices = {key: len(seq) - 1 for key, seq in rows.items()}
-    while min(indices.values()) >= 0:
-        times = {c: rows[c][i][0] for c, i in indices.items()}
-        if end - min(times.values()) > .1:
-            break
-        if max(times.values()) - min(times.values()) <= .020:
-            return dict(indices=indices, rx_mono_sec=times,
-                        xyzw={c: orientations[c][i].tolist() for c, i in indices.items()})
-        indices[max(times, key=times.get)] -= 1
-    raise ValueError("缺少接收时差不超过 20 ms 的新三路帧")
-
-
 def _reference_directory(directory, ref_id):
     if ref_id == directory.name:
         return directory
@@ -272,13 +268,17 @@ def _validate_reference(directory, ref_id, hand, finger):
     if (ref["session_id"], ref["reference_id"], ref["hand"], ref["finger"]) != (
             directory.name, ref_id, hand, finger):
         raise ValueError("标定与会话不匹配")
-    for name in ("fixture.json", "installation.json", "software_zero.json"):
+    names = ("fixture.json", "installation.json", "software_zero.json")
+    if ref.get("valid") is False:
+        print(f"[IMU] {ref_id} 没有有效零位，保留原始数据。", flush=True)
+        names = ("fixture.json",)
+    for name in names:
         if hashlib.sha256((path / name).read_bytes()).hexdigest() != ref["sha256"][name]:
             raise ValueError(f"标定文件 {name} 校验失败")
 
 
 class ImuPreparation:
-    """Read the existing IMU streams. Never send a sensor command or reset the motors."""
+    """Align in the fixture, then use the first recorded home without moving the hand here."""
 
     def __init__(self, recorder, node):
         self.recorder, self.node = recorder, node
@@ -295,11 +295,19 @@ class ImuPreparation:
                 self.recorder.imu[channel].append(sample)
 
         def archive(sample, packet):
+            # Keep the exact CRC-checked packet with this sample, never a later packet.
+            native = (*sample, packet)
+            publish(native)
             rows = self.frames.get(channel)
             if rows is not None:
-                rows.append((*sample, packet))
+                rows.append(native)
+
+        def on_sample(sample):
+            if sample is None:  # Valid 0x23 frames are published once by archive().
+                publish(None)
+
         try:
-            read_channel(port, publish, self.recorder.stopped, on_native=archive)
+            read_channel(port, on_sample, self.recorder.stopped, on_native=archive)
         except Exception as exc:
             print(f"[IMU] {channel} {port} 不可用：{exc}", file=sys.stderr)
 
@@ -310,54 +318,23 @@ class ImuPreparation:
                 worker.start()
                 self.readers[channel] = worker
 
-    def _feedback(self, since):
-        if self.thumb:
-            snap = self.node.snapshot()
-            if snap is None:
-                raise ValueError("尚未收到电机反馈")
-            stamp = snap["feedback_rx"]
-            values = {key: snap[key].tolist() for key in MOTOR_FIELDS}
-        else:
-            motors, stamp = self.node.get_all_motor_feedback_sample()
-            values = {key: [getattr(m, key) for m in motors] for key in (*MOTOR_FIELDS, "error")}
-        if not stamp or stamp < since or any(
-                len(seq) != MOTOR_COUNT or any(v is None or not math.isfinite(v) for v in seq)
-                for seq in values.values()):
-            raise ValueError("缺少本次 28 路电机反馈")
-        return dict(motor_feedback_mono_sec=stamp, **values)
-
-    def _window(self, text, channel=None):
-        keys = [channel] if channel else self.channels
+    def _fixture_window(self, text, channel):
         while True:
             confirmed = _confirm(text)
             self._ensure_readers()
             print("请保持静止约 1 秒…", flush=True)
             start = time.monotonic()
-            self.frames = {key: [] for key in keys}
+            self.frames = {channel: []}
             try:
-                time.sleep(.9)
-                if not channel:
-                    # Y_Hand_Node publishes only in response to a command. The normal
-                    # timer is paused. Send a single released frame, never a position target.
-                    msg = YHandMsg()
-                    msg.motors = [Motor() for _ in range(MOTOR_COUNT)]
-                    msg.pretightenforce.flag = False
-                    request = time.monotonic()
-                    self.node.publisher.publish(msg)
-                time.sleep(.1)
+                time.sleep(1.0)
             finally:
                 batch, self.frames = self.frames, {}
             end = time.monotonic()
             try:
-                raw = {k: [s for s in batch[k] if start <= s[0] <= end] for k in keys}
-                windows, orientations = {}, {}
-                for key in keys:
-                    windows[key], orientations[key] = _orientation_window(key, raw[key], end)
-                result = dict(confirmed_mono=confirmed, start_mono=start, end_mono=end, channels=windows)
-                if not channel:
-                    result["latest"] = _matched_pose(raw, orientations, end)
-                    result["motor_feedback"] = self._feedback(request)
-                return result
+                raw = [s for s in batch[channel] if start <= s[0] <= end]
+                window, _ = _orientation_window(channel, raw, end)
+                return dict(confirmed_mono=confirmed, start_mono=start, end_mono=end,
+                            channels={channel: window})
             except ValueError as exc:
                 print(f"[IMU] {exc}。请等待新的原生数据，按 Enter 重试本步。", flush=True)
 
@@ -387,24 +364,20 @@ class ImuPreparation:
             hashes[name] = hashlib.sha256(data).hexdigest()
 
         self._ensure_readers()
-        print(f"[IMU] {rec.hand} {rec.finger}，先同槽标定，再安装。标定期间不驱动运动或重设零点。")
+        print(f"[IMU] {rec.hand} {rec.finger}，先同槽标定，再安装。正式采集首条回零结果用作零位。")
         poses = {}
         for ch, _, port in CHANNELS:
-            poses[ch] = self._window(f"将 {ch} ({port}) 同向放入同一定位键槽", ch)
+            poses[ch] = self._fixture_window(f"将 {ch} ({port}) 同向放入同一定位键槽", ch)
         means = {c: poses[c]["channels"][c]["mean_xyzw"] for c in self.channels}
         alignment = {c: _alignment(means["CH3"], means[c]) for c in self.channels}
         write("fixture.json", poses=poses, mean_xyzw=means, alignment_xyzw=alignment)
         layout = "、".join(f"{k} → {v['position']}" for k, v in bindings.items())
-        installed = self._window(f"按 {layout} 刚性安装到 {rec.hand} {rec.finger}，固定掌部和整手")
-        write("installation.json", window=installed)
-        zero = self._window("保持整手在已有绝对零位参考姿态，记录 IMU 软件零位")
-        write("software_zero.json", window=zero, zero_xyzw=zero["latest"]["xyzw"])
-        started = _confirm("标定已保存。解除手指运动约束，保留掌部固定，保持起姿并开始采集")
-        write("reference.json", sha256=hashes, alignment_xyzw=alignment,
-              zero_xyzw=zero["latest"]["xyzw"], start_confirmed_mono=started,
-              method="latest_matched_native_triplet", max_pair_skew_sec=.02,
-              alignment="C_i = K3 * inverse(Ki)", motor_zero_reset=False)
-        # Do not let calibration responses satisfy the original startup feedback wait.
+        self.mounted = _confirm(f"按 {layout} 刚性安装到 {rec.hand} {rec.finger}，确认安装完成")
+        self.started = _confirm("固定掌部，确认手指可自由运动、夹具不阻挡，开始正式采集")
+        self.write, self.hashes, self.alignment = write, hashes, alignment
+        self.first_id = rec.count + 1
+        rec.preparation = self
+        # Only fresh feedback and native packets from this run may enter its reference.
         with self.node._lock:
             self.node.feedback_received = False
         if self.thumb:
@@ -412,6 +385,80 @@ class ImuPreparation:
         for slot in rec.imu.values():
             slot.clear()
         return True
+
+    def unavailable(self, reason):
+        print(f"[IMU] {reason}。本次无有效零位，保留原始结果，不取后续点替代。", flush=True)
+        self.write("reference.json", method="first_home_reference", valid=False, paired_valid=False, reason=reason,
+                   alignment_xyzw=self.alignment, sha256=self.hashes, motor_zero_reset=False)
+
+    def save_home(self, row, snapshot, feedback):
+        """Derive both compatibility files from exactly one saved motor/sensor result."""
+        if row["record_id"] != self.first_id:
+            return
+        stamp, captured, joint, skeleton, imu = snapshot
+        files = ["samples.csv", "manus.csv", "imu.csv"]
+        if self.thumb:
+            files.append("frames.csv")
+        source = dict(method="first_home_reference", source_record_id=self.first_id,
+                      source_sample_index=0 if self.thumb else None, source_files=files,
+                      motor_feedback_mono_sec=stamp, snapshot_mono_sec=captured,
+                      manus_joint_available=joint is not None, manus_skeleton_available=skeleton is not None,
+                      manus_joint_rx_mono_sec=joint[0] if joint else None,
+                      manus_skeleton_rx_mono_sec=skeleton[0] if skeleton else None)
+        info = dict(**source, alignment_xyzw=self.alignment, start_confirmed_mono=self.started,
+                    max_pair_skew_sec=.02, alignment="C_i = K3 * inverse(Ki)", motor_zero_reset=False)
+        try:
+            if feedback is None:
+                raise ValueError("首条记录没有已确认的回零反馈")
+            if self.thumb:
+                if row.get("combo_id") != "home_reference" or not row["reached"] or row["timeout"]:
+                    raise ValueError("拇指首条记录不是已确认的回零")
+                motor = {key: feedback[key].tolist() for key in MOTOR_FIELDS}
+                tolerance = POINT_ARRIVAL_TOL
+            else:
+                if (row.get("zero_status") != "reached" or row.get("sample_valid") != 1
+                        or not (row.get("sample_mode") == "home_reference"
+                                or (row.get("direction") == "reference" and row.get("step_index") == 0))):
+                    raise ValueError("首条记录未确认回零或质量标志无效")
+                motor = {key: [getattr(m, key) for m in feedback] for key in (*MOTOR_FIELDS, "error")}
+                tolerance = mpt.INTERACTIVE_ZERO_TOLERANCE_DEG[row["hand"]]
+            ids = HAND_MOTOR_MAP[row["hand"]][row["finger"]].values()
+            if (not stamp or stamp < self.started or not 0 <= captured - stamp <= FEEDBACK_STALE_SEC
+                    or any(len(seq) != MOTOR_COUNT or any(v is None or not math.isfinite(v) for v in seq)
+                           for seq in motor.values())
+                    or any(abs(motor["pos"][mid - 1]) > tolerance for mid in ids)):
+                raise ValueError("该手指回零反馈缺失、过期或超出原回零容差")
+
+            channels, xyzw, times = {}, {}, {}
+            for key in self.channels:
+                sample = imu.get(key)
+                if sample is None:
+                    raise ValueError(f"{key} 缺少原生 0x23 数据")
+                rx, timer, w, x, y, z, packet = sample
+                if (rx < self.started or not 0 <= captured - rx <= .1
+                        or not .98 <= math.hypot(w, x, y, z) <= 1.02):
+                    raise ValueError(f"{key} 四元数过期或无效")
+                times[key] = rx
+                xyzw[key] = [x, y, z, w]
+                raw = dict(rx_mono_sec=rx, device_timer_us=timer, wxyz=[w, x, y, z],
+                           packet_id="0x23", packet_hex=packet.hex())
+                channels[key] = dict(raw=[raw], mean_xyzw=xyzw[key])
+            if max(times.values()) - min(times.values()) > .020:
+                raise ValueError("同一快照中三路接收时差超过 20 ms")
+        except ValueError as exc:
+            print(f"[IMU] {exc}。本次无有效零位，保留原始结果，不取后续点替代。", flush=True)
+            self.write("reference.json", **info, valid=False, paired_valid=False, reason=str(exc), sha256=self.hashes)
+            return
+
+        latest = dict(indices=dict.fromkeys(self.channels, 0), rx_mono_sec=times, xyzw=xyzw)
+        window = dict(confirmed_mono=self.mounted, start_mono=min(stamp, *times.values()),
+                      end_mono=captured, channels=channels, latest=latest,
+                      motor_feedback=dict(motor_feedback_mono_sec=stamp, **motor))
+        self.write("installation.json", **source, window=window)
+        self.write("software_zero.json", **source, window=window, zero_xyzw=xyzw)
+        self.write("reference.json", **info, valid=True, paired_valid=joint is not None and skeleton is not None,
+                   sha256=self.hashes, zero_xyzw=xyzw)
+        print(f"[IMU] 安装姿态和软件零位已关联回零记录 {self.first_id}。", flush=True)
 
 
 class ResultRecorder:
@@ -487,8 +534,9 @@ class ResultRecorder:
             self.outbox.put(None)
             self.worker.join()
 
-    def capture(self, feedback_ts):
+    def capture(self, feedback_ts, *, home_feedback=None):
         """Freeze this point before frame flushing or any recovery movement."""
+        self.home_feedback = home_feedback
         self.pending = (feedback_ts, time.monotonic(), _take(self.joint), _take(self.skeleton),
                         {name: _take(slot) for name, slot in self.imu.items()})
 
@@ -566,7 +614,7 @@ class ResultRecorder:
         clock = dict(zip(CLOCK_COLUMNS, snapshot[:2]))
         common.update(clock)
         writer.writerow({**motor, **self.identity(), **clock})
-        self.outbox.put((common, snapshot))
+        self.outbox.put((common, snapshot, self.home_feedback if self.count == self.preparation.first_id else None))
 
     def _fields(self, snapshot):
         feedback_ts, captured, joint, skeleton, imu = snapshot
@@ -601,11 +649,19 @@ class ResultRecorder:
             item = self.outbox.get()
             if item is None:
                 return
-            for name, row in self.sensor_rows(*item).items():
+            common, snapshot, home_feedback = item
+            saved = True
+            for name, row in self.sensor_rows(common, snapshot).items():
                 try:
                     _append_records(self.directory / (name + ".csv"), [row])
                 except OSError as exc:
+                    saved = False
                     _sensor_warning(name + ".csv", exc)
+            if saved and common["record_id"] == self.preparation.first_id:
+                try:
+                    self.preparation.save_home(common, snapshot, home_feedback)
+                except Exception as exc:
+                    _sensor_warning("IMU 零位未保存", exc)
 
 
 def _select_finger():
@@ -3313,6 +3369,44 @@ def _normalize_target_fingers(target_finger_raw: str) -> list[str]:
     return list(dict.fromkeys(fingers))
 
 
+def _save_thumb_home(node):
+    """One confirmed frame at point 0, outside the motion log and quotas."""
+    recorder = node.results
+    imu, snap = node.imu_latest.copy(), node.snapshot()
+    if snap is None:
+        recorder.preparation.unavailable("拇指回零时缺少电机反馈")
+        return
+    ids = HAND_MOTOR_MAP[recorder.hand]["thumb"].values()
+    if (not 0 <= snap["feedback_age"] <= FEEDBACK_STALE_SEC
+            or not all(map(math.isfinite, _flatten_feedback(snap)))
+            or any(abs(snap["pos"][mid - 1]) > POINT_ARRIVAL_TOL for mid in ids)):
+        recorder.preparation.unavailable("拇指回零快照无有效零位反馈")
+        return
+
+    joint = _thumb_glove_values(snap["glove48"], recorder.hand)
+    skeleton = _extract_glove_skeleton176(snap["glove_skeleton176"])
+    if not (snap["glove_age"] <= FEEDBACK_STALE_SEC and all(map(math.isfinite, joint))):
+        joint = []
+    if not (snap["glove_raw_age"] <= FEEDBACK_STALE_SEC and all(map(math.isfinite, skeleton))
+            and any(skeleton[1:])):
+        skeleton = []
+    for channel, sample in imu.items():
+        if sample is None or not 0 <= snap["mono"] - sample[0] <= .1:
+            imu[channel] = None
+    sensors = (snap["feedback_rx"], snap["mono"],
+               (snap["joint_rx"], *joint) if joint else None,
+               (snap["skeleton_rx"], *skeleton) if skeleton else None, imu)
+    label = "home_reference"
+    if not joint or not skeleton or not all(imu.values()):
+        label = "home_reference_incomplete"
+        print("[thumb] 零位传感器数据不全，缺失项留空，本行不可用作完整基准。", flush=True)
+    feedback = [0.0, *_flatten_feedback(snap)]
+    home = dict(global_point_id=0, combo_id="home_reference", reached=True, timeout=False)
+    _save_point_files({"finger_root": recorder.directory}, 0, home, recorder,
+                      [sensors], [feedback], snap["cmd_matrix"], joint, skeleton, feedback, label, 1)
+    recorder.preparation.save_home({**recorder.identity(), **home}, sensors, snap)
+
+
 def _save_point_files(
     finger_dirs: dict,
     point_id: int,
@@ -4911,7 +5005,7 @@ def _thumb_session(args, stack):
 
     resuming = resume_enabled
     resume_state = None
-    count = 0
+    record_count = 0
     if resuming:
         resume_file = (Path(args.resume_file).expanduser() if args.resume_file
                        else output_root / "resume.json").resolve()
@@ -4930,11 +5024,12 @@ def _thumb_session(args, stack):
                 or resume_state.get("run_root") != str(run_root)):
             raise ValueError("拇指检查点与会话目录、手侧或手指不匹配")
         stream = stack.enter_context(_open_samples(run_root / "samples.csv"))
-        count = _check_recording(run_root, stream, hand, "thumb")
+        record_count, count = _check_recording(run_root, stream, hand, "thumb")
         thumb_state = resume_state.get("finger_states", {}).get("thumb", {})
-        if (resume_state.get("global_point") != count or thumb_state.get("point_id") != count):
+        if (resume_state.get("global_point") != count or thumb_state.get("point_id", 0) != count):
             raise ValueError("拇指检查点与已保存结果数量不一致，拒绝续写")
-        with (run_root / "point_log.csv").open(encoding="utf-8", newline="") as log:
+        log_path = run_root / "point_log.csv"
+        with (log_path.open(encoding="utf-8", newline="") if count or log_path.exists() else nullcontext([])) as log:
             log_count = 0
             for log_count, entry in enumerate(csv.DictReader(log, strict=True), 1):
                 if int(entry["point_id"]) != log_count or int(entry["global_point_id"]) != log_count:
@@ -4982,7 +5077,7 @@ def _thumb_session(args, stack):
         defaults_hand=defaults_hand,
     )
     node.results = ResultRecorder(args, "thumb")
-    node.results.bind(run_root, count)
+    node.results.bind(run_root, record_count)
     node.imu_latest = dict.fromkeys(node.results.imu)
     # Start the executor for feedback only. The original idle-tension command
     # must not be published while the operator is mounting the sensors.
@@ -5128,6 +5223,14 @@ def _thumb_session(args, stack):
                                              require_glove=False, require_glove_raw=False)
         if not ready_ok:
             raise RuntimeError(f"Startup not ready: {ready_msg}")
+        if not resuming:
+            # The legacy thumb scheduler has no automatic first home. Use its six-motor routine once.
+            while not _run_zero_calibration(node, defaults_hand, finger="thumb")["success"]:
+                node.set_command_matrix(_build_uniform_current_matrix(0.0))
+                _confirm("拇指回零未确认，已释放输出。确认可安全运动后重试回零")
+            _save_thumb_home(node)
+        else:
+            node.results.preparation.unavailable("拇指续采不重复写入首条回零，重装后不沿用旧零位")
         _persist_runtime_state(
             phase="auto",
             reason="ready",
@@ -6705,6 +6808,7 @@ from motor_position_test import TENSION_CURRENT_A, TENSION_SEC
 
 STEP_DEG = 5.0
 SIDE_STEP_DEG = 3.0
+INDEX_FLEXION_STEP_DEG = 5.0
 FLEXION_CONDITION_STEP_DEG = 20.0
 FLEXION_ORDER_STEP_DEG = 10.0
 EXTENSOR_TO_ZERO_STEP_DEG = 20.0
@@ -6739,6 +6843,11 @@ EXTENSOR_HANDOFF_SWEEPS = {
     "ring": {
         "flexor": FLEXOR_ENDPOINT_DEG,
         "extensor": 430.0,
+        **SIDE_ENDPOINTS,
+    },
+    "little": {
+        "flexor": FLEXOR_ENDPOINT_DEG,
+        "extensor": 400.0,
         **SIDE_ENDPOINTS,
     },
 }
@@ -6806,10 +6915,8 @@ def _resolve_endpoints(args, finger, script_dir, *, side_only=False):
     if not isinstance(overrides, dict) or overrides.keys() - {str(motor_id) for motor_id in motors.values()}:
         raise ValueError("motor_endpoints 必须是以本次采集电机编号为键的 JSON 对象")
     defaults = EXTENSOR_HANDOFF_SWEEPS.get(finger, SIDE_ENDPOINTS)
-    if args.hand == "left" and finger == "index":
+    if args.hand == "left" and finger in ("index", "little"):
         defaults = {role: value for role, value in defaults.items() if role != "extensor"}
-    elif finger == "little":
-        defaults = {"flexor": FLEXOR_ENDPOINT_DEG, **SIDE_ENDPOINTS}
     settings = {str(motor_id): defaults[role] for role, motor_id in motors.items() if role in defaults}
     settings.update(overrides)
 
@@ -6855,12 +6962,13 @@ def _sweep_targets(endpoint, *, toward_zero=False, step_deg=STEP_DEG, start_deg=
         yield end
 
 
-def _flexion_conditions(boundary, start_group=1):
+def _flexion_conditions(boundary, start_group=1, *, finger=None):
     # Index zero is the home position, so the grid index equals the CSV condition_index.
-    count = math.ceil(abs(boundary) / FLEXION_CONDITION_STEP_DEG)
+    step_deg = INDEX_FLEXION_STEP_DEG if finger == "index" else FLEXION_CONDITION_STEP_DEG
+    count = math.ceil(abs(boundary) / step_deg)
     if start_group < 1 or start_group > max(1, count):
         raise ValueError(f"起始组号 {start_group} 无效，当前边界 {boundary:g}° 共 {count} 组，组号从 1 开始")
-    return islice(_sweep_targets(boundary, step_deg=FLEXION_CONDITION_STEP_DEG), start_group, None)
+    return islice(_sweep_targets(boundary, step_deg=step_deg), start_group, None)
 
 
 def _extensor_return_targets(start, baseline):
@@ -7271,8 +7379,9 @@ def _collect(node, hand, finger, endpoints, output_dir, *, side_only=False, inde
                 if index == 0 and not toward_zero:
                     sample_mode = "home_reference"
                     strategy = "none"
-                    positions, sample_ts = _collection_feedback(node, "回零基准")
-                    node.results.capture(sample_ts)
+                    feedback, sample_ts = mpt.checked_feedback(node, "回零基准")
+                    positions = [fb.pos for fb in feedback]
+                    node.results.capture(sample_ts, home_feedback=feedback)
                     reached_pos = positions[motor_id - 1]
                     error = abs(reached_pos - target)
                     sample_count = 0
@@ -7510,6 +7619,7 @@ def _collect_flexion_orders(node, hand, finger, endpoints, output_dir, *, select
     extensor = finger_motors["extensor"]
     side_ids = tuple(finger_motors[role] for role in ("abduction", "adduction"))
     orders = (selected_order,) if selected_order else FLEXION_ORDERS
+    forward_step_deg = INDEX_FLEXION_STEP_DEG if finger == "index" else FLEXION_ORDER_STEP_DEG
     path = node.results.directory / "samples.csv"
     motor_ids = range(1, MOTOR_COUNT + 1)
     tension = {mid: [0.0, 0.0, TENSION_CURRENT_A, 0.0, 0.0] for mid in motor_ids}
@@ -7528,13 +7638,23 @@ def _collect_flexion_orders(node, hand, finger, endpoints, output_dir, *, select
             first_role, second_role = FLEXION_ORDERS[order]
             first, second = finger_motors[first_role], finger_motors[second_role]
             condition_side_reference = []
-            conditions = _flexion_conditions(endpoints[first], start_group)
+            conditions = _flexion_conditions(endpoints[first], start_group, finger=finger)
             for condition_index, condition in enumerate(conditions, start=start_group):
                 label = f"{order} 第 {condition_index} 组，M{first:02d} 条件 {condition:g}°"
                 print(label, flush=True)
                 zero_result = "reached" if recovery_home else _home_for_collection(node, hand, finger)
                 recovery_home = None
-                zero_positions, sample_ts = _collection_feedback(node, "顺序屈曲回零")
+                feedback, sample_ts = mpt.checked_feedback(node, "顺序屈曲回零")
+                zero_positions = [fb.pos for fb in feedback]
+                # A flexion-only run has no sweep row. Reuse its existing pre-motion feedback.
+                if node.results.count + 1 == node.results.preparation.first_id and zero_result != "zero_stall_failed":
+                    node.results.capture(sample_ts, home_feedback=feedback)
+                    home = dict(wall_time_sec=time.time(), hand=hand, finger=finger, flexion_order=order,
+                                condition_index=0, step_index=0, sample_mode="home_reference", direction="reference",
+                                sample_valid=int(zero_result == "reached"), quality_flag=ZERO_FLAGS.get(zero_result, ""),
+                                zero_status=zero_result)
+                    home.update({f"motor_{mid}_pos": zero_positions[mid-1] for mid in motor_ids})
+                    node.results.save(writer, columns, [home.get(key) for key in columns])
                 if zero_result == "zero_stall_failed":
                     recovery_home = False
                     node.results.capture(sample_ts)
@@ -7589,7 +7709,7 @@ def _collect_flexion_orders(node, hand, finger, endpoints, output_dir, *, select
                     start = baseline[second - 1]
                     boundary = endpoints[second]
                     # Preserve the passive reference separately from the commanded zero sample.
-                    forward_targets = _sweep_targets(boundary, step_deg=FLEXION_ORDER_STEP_DEG)
+                    forward_targets = _sweep_targets(boundary, step_deg=forward_step_deg)
                     restore_condition = False
                     skip_return = False
                     for step, target in enumerate(chain((None,), forward_targets)):
@@ -7752,7 +7872,7 @@ def _test_index_combo(node, defaults_hand, output_dir, *, model="linear", extens
     if zero_result == "zero_stall_failed":
         return
     feedback, sample_ts = mpt.checked_feedback(node, "组合零位")
-    node.results.capture(sample_ts)
+    node.results.capture(sample_ts, home_feedback=feedback)
     reference = {mid: feedback[mid - 1].pos for mid in COMBO_MOTORS}
 
     path = node.results.directory / "samples.csv"
@@ -7955,7 +8075,7 @@ def main():
                 if args.flexion_order:
                     first_role = FLEXION_ORDERS[args.flexion_order][0]
                     first = flexors[first_role]
-                    target = next(_flexion_conditions(endpoints[first], args.start_group), None)
+                    target = next(_flexion_conditions(endpoints[first], args.start_group, finger=finger), None)
                     if target is None:
                         raise ValueError("所选组合的条件边界为 0°，没有可采集的组")
                     print(f"{args.flexion_order} 从第 {args.start_group} 组开始，M{first:02d} 条件 {target:g}°", flush=True)

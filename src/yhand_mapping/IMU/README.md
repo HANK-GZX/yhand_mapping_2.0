@@ -48,12 +48,13 @@ bash src/yhand_mapping/IMU/init_imu.sh
 
 ## IMU 版启动标定
 
-仅 IMU 版需要交互终端，launch 使用 gnome-terminal。初始化串口后进入采集窗口。每步按 Enter 确认，输入 q 并回车退出。每次记录保持静止约一秒。缺少新原生帧或窗口无效时会提示重新确认当前步骤。
+仅 IMU 版需要交互终端，launch 使用 gnome-terminal。初始化串口后进入采集窗口。每步按 Enter 确认，输入 q 并回车退出。每只 IMU 在同槽标定时保持静止约一秒。缺少新原生帧或窗口无效时会提示重新确认当前步骤。
 
 1. 依次把 CH3、CH2、CH1 同向放入同一定位键槽，每只分别按 Enter。保存原生 0x23 帧、设备及主机时间、Markley 四元数均值和以 CH3 为参考的对齐量到 `fixture.json`。线序 wxyz，计算用 xyzw，对齐为 K3 × inverse(Ki)。
-2. 将三只 IMU 刚性安装到所选手指，固定掌部和整手后按 Enter。拇指对应第一掌骨、近节、远节，其他手指对应近节、中节、远节。`installation.json` 保存三路姿态和电机反馈。
-3. 操作者确认整手保持已有绝对零位参考姿态，按 Enter 写入 `software_zero.json`。取窗口末端按主机接收时间匹配的三路实测四元数，最大时差 20 ms。安装和软件零位各请求一次全零增益、零电流释放帧以取得驱动反馈。标定不预紧、不执行回零运动、不触发 Set Zero。
-4. 解除手指运动约束并保持起姿，按 Enter 开始。此时写入 `reference.json` 关联会话、手侧、手指、通道、对齐量、软件零位及文件校验值。标定只提供参考，采集结果仍为原始四元数。
+2. 将三只 IMU 刚性安装到所选手指，按 Enter 确认安装。拇指对应第一掌骨、近节、远节，其他手指对应近节、中节、远节。固定掌部，确认手指可自由运动且夹具不阻挡，按 Enter 开始正式采集。
+3. 安装姿态和软件零位共用正式采集的首条回零结果。新会话取 `record_id=1` 的 `home_reference`，组合测试取原有首个 `direction=reference` 点。纯顺序屈曲把首次条件运动前已有的回零反馈记为第 0 组。四指不额外回零。拇指新会话调用原有六电机回零，基准行 `combo_id=home_reference`、点号 0，不计入配额、点日志或训练运动点。程序不执行 Set Zero。
+4. 首条回零确认有效且三路原生 0x23 齐全时，`installation.json` 和 `software_zero.json` 从同一个快照生成。兼容字段 `window` 每通道只含这一帧，原始 wxyz 只换序为 xyzw。按原标定要求检查四元数模长 0.98～1.02、帧龄不超过 100 ms、三路接收时差不超过 20 ms。无独立安装或软件零位采样窗口。
+5. `reference.json` 的 `source_record_id` 与 `session_id` 关联电机、MANUS 和 IMU。`valid` 表示 IMU 参考有效，`paired_valid` 还要求 MANUS 关节和骨骼可用。零位无效时提示原因，保留原始数据，不生成有效零位、不用后续点补位。
 
 ## 会话与续采
 
@@ -62,7 +63,7 @@ bash src/yhand_mapping/IMU/init_imu.sh
 - `samples.csv` 保留电机结果和原有标识。以 `session_id + record_id` 关联同一结果。`manus.csv` 和 IMU 版的 `imu.csv` 各只含自身来源数据及公共标识、时戳。原有 `config.json`、扫描汇总和发生时的停滞日志均在本会话。无 IMU 版不写 IMU 或标定文件。
 - 四指的 `frames.csv` 只记录原单电机扫描全过程。纯顺序屈曲和组合测试没有原始过程帧，只有表头。最终反馈选定时冻结缓存，电机行写入后由后台按序保存传感器结果。保留异常点标签。每个结果消耗一次最新缓存，缺失来源保留通道和可用性，数值与时间留空。
 - 拇指 `samples.csv` 每点一行，保留窗口标签、样本数、原命令矩阵及电机均值，公共时戳取窗口末帧。`frames.csv` 仅保留原结果时间窗内的逐帧电机反馈，`manus.csv` 和 `imu.csv` 用同一点号和 `sample_index` 逐帧对应。MANUS 原分量均值在每点首帧的 `manus_mean_*` 列。窗口内缓存可能重复。保留点日志、汇总、事件和 `resume.json`。不额外创建过程记录。
-- 续采传入 `resume_csv:=<会话目录绝对路径>` 或该目录中的 `samples.csv`。拇指需有同会话的 `resume.json`。顺序屈曲沿用 `flexion_order` 和 `start_group`，已有组禁止重复。锁定电机结果并检查手侧、手指、传感器版本、表头和逐行关联。旧布局不自动迁移或追加。IMU 版续采会重新标定，新参考存入 `references/resume_<时间戳>/`，行内 `reference_id` 指向对应参考，首次标定编号等于会话名。
+- 续采传入 `resume_csv:=<会话目录绝对路径>` 或该目录中的 `samples.csv`。拇指需有同会话的 `resume.json`。顺序屈曲沿用 `flexion_order` 和 `start_group`，已有组禁止重复。锁定电机结果并检查手侧、手指、传感器版本、表头和逐行关联。旧布局不自动迁移或追加。IMU 版续采会重新标定，新参考存入 `references/resume_<时间戳>/`，行内 `reference_id` 指向对应参考，首次标定编号等于会话名。 四指续采只取本次新增的第一条回零结果。拇指续采不重复写入第 0 点，重新安装后缺少新的首点参考，当前续采标记为无有效零位。需要重新建立拇指零位时请新建采集会话。
 
 ## 两种分支的时间戳与原始通道
 

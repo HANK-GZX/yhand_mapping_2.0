@@ -114,6 +114,7 @@ def _check_recording(directory, stream, hand, finger, *, order=None, start_group
             if others[name].fieldnames != config.get(name + "_columns"):
                 raise ValueError(f"{path} 表头与会话不一致")
         count = 0
+        home_rows = 0
         for count, row in enumerate(motor, 1):
             if (None in row or None in row.values() or row["session_id"] != directory.name
                     or row["hand"] != hand or row["finger"] != finger or int(row["record_id"]) != count):
@@ -125,8 +126,15 @@ def _check_recording(directory, stream, hand, finger, *, order=None, start_group
                     raise ValueError("顺序屈曲记录格式不正确")
                 if sequence == order and int(row["condition_index"]) >= start_group:
                     raise ValueError(f"已有 {order} 第 {row['condition_index']} 组数据，拒绝重复续写")
-            elif int(row["point_id"]) != count or int(row["global_point_id"]) != count:
-                raise ValueError("拇指点号与已保存记录不一致")
+            else:
+                if row["combo_id"] == "home_reference":
+                    if (count != 1 or row["reached"] != "1" or row["timeout"] != "0"
+                            or row["result_sample_count"] != "1"
+                            or row["result_window_label"] not in ("home_reference", "home_reference_incomplete")):
+                        raise ValueError("拇指零位基准重复或格式错误")
+                    home_rows = 1
+                if int(row["point_id"]) != count - home_rows or int(row["global_point_id"]) != count - home_rows:
+                    raise ValueError("拇指点号与已保存记录不一致")
 
             samples = int(row["result_sample_count"]) if thumb else 1
             if samples < 0:
@@ -156,6 +164,8 @@ def _check_recording(directory, stream, hand, finger, *, order=None, start_group
             if raw.read(1) != b"\n":
                 raise ValueError(f"{name}.csv 末行未完整结束")
     stream.seek(0, 2)
+    if thumb:
+        return count, count - home_rows  # CSV record IDs include the baseline, motion quotas do not.
     return count
 
 
@@ -3062,6 +3072,38 @@ def _normalize_target_fingers(target_finger_raw: str) -> list[str]:
     return list(dict.fromkeys(fingers))
 
 
+def _save_thumb_home(recorder, snap):
+    """One confirmed frame at point 0, outside the motion log and quotas."""
+    ids = HAND_MOTOR_MAP[recorder.hand]["thumb"].values()
+    if (snap is None or not 0 <= snap["feedback_age"] <= FEEDBACK_STALE_SEC
+            or not all(map(math.isfinite, _flatten_feedback(snap)))
+            or any(abs(snap["pos"][mid - 1]) > POINT_ARRIVAL_TOL for mid in ids)):
+        print("[thumb] 缺少有效的回零反馈，未写入零位基准。", flush=True)
+        return False
+
+    joint = _thumb_glove_values(snap["glove48"], recorder.hand)
+    skeleton = _extract_glove_skeleton176(snap["glove_skeleton176"])
+    if not (snap["glove_age"] <= FEEDBACK_STALE_SEC and all(map(math.isfinite, joint))):
+        joint = []
+    if not (snap["glove_raw_age"] <= FEEDBACK_STALE_SEC and all(map(math.isfinite, skeleton))
+            and any(skeleton[1:])):
+        skeleton = []
+    sensors = (snap["feedback_rx"], snap["mono"],
+               (snap["joint_rx"], *joint) if joint else None,
+               (snap["skeleton_rx"], *skeleton) if skeleton else None)
+    label = "home_reference"
+    if not joint or not skeleton:
+        label = "home_reference_incomplete"
+        print("[thumb] 零位传感器数据不全，缺失项留空，本行不可用作完整基准。", flush=True)
+    feedback = [0.0, *_flatten_feedback(snap)]
+    _save_point_files(
+        {"finger_root": recorder.directory}, 0,
+        dict(global_point_id=0, combo_id="home_reference", reached=True, timeout=False),
+        recorder, [sensors], [feedback], snap["cmd_matrix"], joint, skeleton, feedback, label, 1,
+    )
+    return True
+
+
 def _save_point_files(
     finger_dirs: dict,
     point_id: int,
@@ -4660,7 +4702,7 @@ def _thumb_session(args, stack):
 
     resuming = resume_enabled
     resume_state = None
-    count = 0
+    record_count = 0
     if resuming:
         resume_file = (Path(args.resume_file).expanduser() if args.resume_file
                        else output_root / "resume.json").resolve()
@@ -4679,11 +4721,12 @@ def _thumb_session(args, stack):
                 or resume_state.get("run_root") != str(run_root)):
             raise ValueError("拇指检查点与会话目录、手侧或手指不匹配")
         stream = stack.enter_context(_open_samples(run_root / "samples.csv"))
-        count = _check_recording(run_root, stream, hand, "thumb")
+        record_count, count = _check_recording(run_root, stream, hand, "thumb")
         thumb_state = resume_state.get("finger_states", {}).get("thumb", {})
-        if (resume_state.get("global_point") != count or thumb_state.get("point_id") != count):
+        if (resume_state.get("global_point") != count or thumb_state.get("point_id", 0) != count):
             raise ValueError("拇指检查点与已保存结果数量不一致，拒绝续写")
-        with (run_root / "point_log.csv").open(encoding="utf-8", newline="") as log:
+        log_path = run_root / "point_log.csv"
+        with (log_path.open(encoding="utf-8", newline="") if count or log_path.exists() else nullcontext([])) as log:
             log_count = 0
             for log_count, entry in enumerate(csv.DictReader(log, strict=True), 1):
                 if int(entry["point_id"]) != log_count or int(entry["global_point_id"]) != log_count:
@@ -4731,7 +4774,7 @@ def _thumb_session(args, stack):
         defaults_hand=defaults_hand,
     )
     node.results = ResultRecorder(args, "thumb")
-    node.results.bind(run_root, count)
+    node.results.bind(run_root, record_count)
     spin_thread = threading.Thread(target=_spin_node, args=(node,), daemon=True)
     spin_thread.start()
 
@@ -4874,7 +4917,7 @@ def _thumb_session(args, stack):
         if runtime_interactive:
             print(
                 "\n[auto-menu] 已就绪。输入命令后按回车："
-                " a=开始自动采集, "
+                " a=开始自动采集（新会话先回零记录拇指基准）, "
                 "f <finger>=设置优先手指, "
                 "m=人工补点, z=回0, t=全手-0.1A, i=全手0A, e=急停(0A), q=安全退出, h=帮助"
             )
@@ -4882,6 +4925,7 @@ def _thumb_session(args, stack):
                 try:
                     raw_menu = input("[auto-menu] > ").strip()
                 except EOFError:
+                    stop_requested = True
                     break
                 if not raw_menu:
                     continue
@@ -4962,6 +5006,8 @@ def _thumb_session(args, stack):
                         node, defaults_hand, finger="thumb" if target_fingers == ["thumb"] else None)
                     zero_calib_total_events += 1
                     if calib_result["success"]:
+                        if not resuming and not node.results.count:
+                            _save_thumb_home(node.results, node.snapshot())
                         zero_calib_state = "ok"
                         zero_calib_fail_streak = 0
                         print(
@@ -5004,6 +5050,22 @@ def _thumb_session(args, stack):
                         print("[auto-menu] all motors current set to 0A.")
                     continue
                 print(f"[auto-menu] unknown command: {raw_menu!r}")
+
+        # A successful startup menu 'z' already supplied this session's reference.
+        if not stop_requested and not resuming and not node.results.count:
+            home = _run_zero_calibration(node, defaults_hand, finger="thumb")
+            if not home["success"] or not _save_thumb_home(node.results, node.snapshot()):
+                zero_calib_total_events += 1
+                zero_calib_failed_events += 1
+                zero_calib_fail_streak += 1
+                zero_calib_state = "home_feedback_invalid" if home["success"] else "home_not_reached"
+                _append_csv_row(
+                    hand_root / "zero_calibration_events.csv", _zero_calibration_event_headers(),
+                    [global_point, "thumb", 0, home["attempts"], home["max_attempts"],
+                     home["last_max_abs_pos"], zero_calib_state, zero_calib_fail_streak],
+                )
+                print("[thumb] 回零基准未确认，未写入第 0 点，未开始自动采集。", flush=True)
+                return 1
 
         for finger_idx, finger in enumerate(target_fingers):
             if stop_requested:
@@ -6434,6 +6496,7 @@ from motor_position_test import TENSION_CURRENT_A, TENSION_SEC
 
 STEP_DEG = 5.0
 SIDE_STEP_DEG = 3.0
+INDEX_FLEXION_STEP_DEG = 5.0
 FLEXION_CONDITION_STEP_DEG = 20.0
 FLEXION_ORDER_STEP_DEG = 10.0
 EXTENSOR_TO_ZERO_STEP_DEG = 20.0
@@ -6468,6 +6531,11 @@ EXTENSOR_HANDOFF_SWEEPS = {
     "ring": {
         "flexor": FLEXOR_ENDPOINT_DEG,
         "extensor": 430.0,
+        **SIDE_ENDPOINTS,
+    },
+    "little": {
+        "flexor": FLEXOR_ENDPOINT_DEG,
+        "extensor": 400.0,
         **SIDE_ENDPOINTS,
     },
 }
@@ -6535,10 +6603,8 @@ def _resolve_endpoints(args, finger, script_dir, *, side_only=False):
     if not isinstance(overrides, dict) or overrides.keys() - {str(motor_id) for motor_id in motors.values()}:
         raise ValueError("motor_endpoints 必须是以本次采集电机编号为键的 JSON 对象")
     defaults = EXTENSOR_HANDOFF_SWEEPS.get(finger, SIDE_ENDPOINTS)
-    if args.hand == "left" and finger == "index":
+    if args.hand == "left" and finger in ("index", "little"):
         defaults = {role: value for role, value in defaults.items() if role != "extensor"}
-    elif finger == "little":
-        defaults = {"flexor": FLEXOR_ENDPOINT_DEG, **SIDE_ENDPOINTS}
     settings = {str(motor_id): defaults[role] for role, motor_id in motors.items() if role in defaults}
     settings.update(overrides)
 
@@ -6584,12 +6650,13 @@ def _sweep_targets(endpoint, *, toward_zero=False, step_deg=STEP_DEG, start_deg=
         yield end
 
 
-def _flexion_conditions(boundary, start_group=1):
+def _flexion_conditions(boundary, start_group=1, *, finger=None):
     # Index zero is the home position, so the grid index equals the CSV condition_index.
-    count = math.ceil(abs(boundary) / FLEXION_CONDITION_STEP_DEG)
+    step_deg = INDEX_FLEXION_STEP_DEG if finger == "index" else FLEXION_CONDITION_STEP_DEG
+    count = math.ceil(abs(boundary) / step_deg)
     if start_group < 1 or start_group > max(1, count):
         raise ValueError(f"起始组号 {start_group} 无效，当前边界 {boundary:g}° 共 {count} 组，组号从 1 开始")
-    return islice(_sweep_targets(boundary, step_deg=FLEXION_CONDITION_STEP_DEG), start_group, None)
+    return islice(_sweep_targets(boundary, step_deg=step_deg), start_group, None)
 
 
 def _extensor_return_targets(start, baseline):
@@ -7239,6 +7306,7 @@ def _collect_flexion_orders(node, hand, finger, endpoints, output_dir, *, select
     extensor = finger_motors["extensor"]
     side_ids = tuple(finger_motors[role] for role in ("abduction", "adduction"))
     orders = (selected_order,) if selected_order else FLEXION_ORDERS
+    forward_step_deg = INDEX_FLEXION_STEP_DEG if finger == "index" else FLEXION_ORDER_STEP_DEG
     path = node.results.directory / "samples.csv"
     motor_ids = range(1, MOTOR_COUNT + 1)
     tension = {mid: [0.0, 0.0, TENSION_CURRENT_A, 0.0, 0.0] for mid in motor_ids}
@@ -7257,7 +7325,7 @@ def _collect_flexion_orders(node, hand, finger, endpoints, output_dir, *, select
             first_role, second_role = FLEXION_ORDERS[order]
             first, second = finger_motors[first_role], finger_motors[second_role]
             condition_side_reference = []
-            conditions = _flexion_conditions(endpoints[first], start_group)
+            conditions = _flexion_conditions(endpoints[first], start_group, finger=finger)
             for condition_index, condition in enumerate(conditions, start=start_group):
                 label = f"{order} 第 {condition_index} 组，M{first:02d} 条件 {condition:g}°"
                 print(label, flush=True)
@@ -7318,7 +7386,7 @@ def _collect_flexion_orders(node, hand, finger, endpoints, output_dir, *, select
                     start = baseline[second - 1]
                     boundary = endpoints[second]
                     # Preserve the passive reference separately from the commanded zero sample.
-                    forward_targets = _sweep_targets(boundary, step_deg=FLEXION_ORDER_STEP_DEG)
+                    forward_targets = _sweep_targets(boundary, step_deg=forward_step_deg)
                     restore_condition = False
                     skip_return = False
                     for step, target in enumerate(chain((None,), forward_targets)):
@@ -7682,7 +7750,7 @@ def main():
                 if args.flexion_order:
                     first_role = FLEXION_ORDERS[args.flexion_order][0]
                     first = flexors[first_role]
-                    target = next(_flexion_conditions(endpoints[first], args.start_group), None)
+                    target = next(_flexion_conditions(endpoints[first], args.start_group, finger=finger), None)
                     if target is None:
                         raise ValueError("所选组合的条件边界为 0°，没有可采集的组")
                     print(f"{args.flexion_order} 从第 {args.start_group} 组开始，M{first:02d} 条件 {target:g}°", flush=True)
